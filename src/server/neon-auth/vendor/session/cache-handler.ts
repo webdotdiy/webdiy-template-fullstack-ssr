@@ -1,5 +1,5 @@
-// Changed from neon-js 186ac6b: its import paths only (README.md in this folder lists the changes).
-import { getSessionDataFromCookie, fetchSessionWithCookie } from './operations';
+// Changed from neon-js 186ac6b: its import paths, and it forwards the dont_remember cookie (README.md in this folder lists the changes).
+import { getSessionDataFromCookie, fetchSessionWithCookie, NEON_AUTH_DONT_REMEMBER_COOKIE_NAME } from './operations';
 import { NEON_AUTH_SESSION_DATA_COOKIE_NAME, NEON_AUTH_SESSION_COOKIE_NAME } from '../constants';
 import { mintSessionDataFromToken } from './minting';
 import { parseCookies } from 'better-auth/cookies';
@@ -51,10 +51,14 @@ export async function trySessionCache(
       return null;
     }
 
+    // Both get-session calls below send the request's dont_remember cookie with the token
+    const dontRememberCookie = extractDontRememberCookie(cookieHeader);
+
     const sessionDataCookieString = await mintSessionDataFromToken(
       sessionTokenCookie,
       baseUrl,
-      cookieConfig
+      cookieConfig,
+      dontRememberCookie
     );
 
     if (!sessionDataCookieString) {
@@ -63,7 +67,7 @@ export async function trySessionCache(
 
     // Fetch session data to return in response body
     try {
-      const sessionData = await fetchSessionWithCookie(sessionTokenCookie, baseUrl);
+      const sessionData = await fetchSessionWithCookie(sessionTokenCookie, baseUrl, dontRememberCookie);
       if (!sessionData.session) {
         return null;
       }
@@ -137,4 +141,13 @@ function extractSessionTokenCookie(cookieHeader: string): string | null {
     return null;
   }
   return `${NEON_AUTH_SESSION_COOKIE_NAME}=${sessionToken}`;
+}
+
+/**
+ * Extract the dont_remember cookie from cookie header, as "name=value"
+ * @internal
+ */
+function extractDontRememberCookie(cookieHeader: string): string | null {
+  const value = parseCookies(cookieHeader).get(NEON_AUTH_DONT_REMEMBER_COOKIE_NAME);
+  return value ? `${NEON_AUTH_DONT_REMEMBER_COOKIE_NAME}=${value}` : null;
 }

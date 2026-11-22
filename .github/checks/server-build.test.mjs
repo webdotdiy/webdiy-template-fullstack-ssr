@@ -984,8 +984,9 @@ describe('the licences', () => {
   const APACHE_SHA256 = '360ccd31d8459144450ed98c208e0f2fd5ee41960b453fba1648b2f1d768caa2';
   // The MIT text, its spaces and line breaks collapsed (SPDX's text, its placeholders filled).
   const MIT_SHA256 = '3b602d57ed31a26d66f191b89f4ea287b342c3b4338333902ab19131e9400dc8';
+  // The three wordings: import paths only, and the two kinds of the dont_remember change (the README's list).
   const NOTICE =
-    /^\/\/ Changed from neon-js ([0-9a-f]{7}): its import paths only \(README\.md in this folder lists the changes\)\.\n/;
+    /^\/\/ Changed from neon-js ([0-9a-f]{7}): (?:its import paths only|its import paths, and it forwards the dont_remember cookie|it reads the dont_remember cookie from an answer that sets one) \(README\.md in this folder lists the changes\)\.\n/;
 
   test('the repository is MIT, copyright Lumeio, Inc., and the README names both licences', () => {
     const mit = read('LICENSE');

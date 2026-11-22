@@ -1,5 +1,6 @@
+// Changed from neon-js 186ac6b: it reads the dont_remember cookie from an answer that sets one (README.md in this folder lists the changes).
 import { signSessionDataCookie } from './operations';
-import { fetchSessionWithCookie } from './operations';
+import { fetchSessionWithCookie, NEON_AUTH_DONT_REMEMBER_COOKIE_NAME } from './operations';
 import { NEON_AUTH_SESSION_DATA_COOKIE_NAME } from '../constants';
 import { serializeSetCookie } from '../utils/cookies';
 import type { SessionCookieConfig } from '../config';
@@ -10,16 +11,18 @@ import type { SessionCookieConfig } from '../config';
  * @param sessionTokenCookie - Session token cookie string (format: "name=value")
  * @param baseUrl - Auth server base URL
  * @param cookieConfig - Cookie configuration
+ * @param dontRememberCookie - The dont_remember cookie, forwarded with the token when given
  * @returns Set-Cookie string or null on error
  */
 async function mintSessionDataCookie(
   sessionTokenCookie: string,
   baseUrl: string,
-  cookieConfig: SessionCookieConfig
+  cookieConfig: SessionCookieConfig,
+  dontRememberCookie?: string | null
 ): Promise<string | null> {
   try {
     // Fetch session data from upstream using the session token
-    const sessionData = await fetchSessionWithCookie(sessionTokenCookie, baseUrl);
+    const sessionData = await fetchSessionWithCookie(sessionTokenCookie, baseUrl, dontRememberCookie);
 
     if (!sessionData.session) {
       return null; // No valid session
@@ -102,8 +105,14 @@ export async function mintSessionDataFromResponse(
     });
   }
 
+  // A dont_remember cookie the same answer set rides the mint's get-session, as the browser's next call will send it
+  const dontRememberCookie = setCookieHeaders.find(cookie =>
+    cookie.trim().startsWith(`${NEON_AUTH_DONT_REMEMBER_COOKIE_NAME}=`) &&
+    !cookie.toLowerCase().includes('max-age=0')
+  );
+
   // Session token was set/updated - mint new session_data cookie
-  return await mintSessionDataCookie(sessionTokenCookie, baseUrl, cookieConfig);
+  return await mintSessionDataCookie(sessionTokenCookie, baseUrl, cookieConfig, dontRememberCookie);
 }
 
 /**
@@ -115,12 +124,14 @@ export async function mintSessionDataFromResponse(
  * @param sessionTokenCookie - Session token cookie string (format: "name=value")
  * @param baseUrl - Auth server base URL
  * @param cookieConfig - Cookie configuration
+ * @param dontRememberCookie - The request's dont_remember cookie, forwarded with the token when given
  * @returns Set-Cookie string for session_data or null on error
  */
 export async function mintSessionDataFromToken(
   sessionTokenCookie: string,
   baseUrl: string,
-  cookieConfig: SessionCookieConfig
+  cookieConfig: SessionCookieConfig,
+  dontRememberCookie?: string | null
 ): Promise<string | null> {
-  return await mintSessionDataCookie(sessionTokenCookie, baseUrl, cookieConfig);
+  return await mintSessionDataCookie(sessionTokenCookie, baseUrl, cookieConfig, dontRememberCookie);
 }

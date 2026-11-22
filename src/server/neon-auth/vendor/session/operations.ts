@@ -1,8 +1,12 @@
-// Changed from neon-js 186ac6b: its import paths only (README.md in this folder lists the changes).
+// Changed from neon-js 186ac6b: its import paths, and it forwards the dont_remember cookie (README.md in this folder lists the changes).
 import type { RequireSessionData, SessionData, SessionDataCookie } from '../types';
 import { validateSessionData } from './validator';
+import { NEON_AUTH_COOKIE_PREFIX } from '../constants';
 import { parseCookies } from 'better-auth/cookies';
 import { SignJWT } from 'jose';
+
+/** Cookie Better Auth sets on a "don't remember me" sign-in and a "view as"; get-session renews no session it rides. */
+export const NEON_AUTH_DONT_REMEMBER_COOKIE_NAME = `${NEON_AUTH_COOKIE_PREFIX}.dont_remember`;
 
 // Default 5-minute TTL for session data cookie (in seconds)
 export const DEFAULT_SESSION_CACHE_TTL_SECONDS = 300;
@@ -167,11 +171,14 @@ export async function getSessionDataFromCookie(
  *
  * @param sessionTokenCookie - Session token cookie string (can be Set-Cookie header or "name=value" format)
  * @param baseUrl - Auth server base URL
+ * @param dontRememberCookie - The dont_remember cookie (either format), sent with the token when given, so
+ *   get-session leaves a "don't remember me" or "view as" session's end where it is
  * @returns Session data from upstream
  */
 export async function fetchSessionWithCookie(
   sessionTokenCookie: string,
-  baseUrl: string
+  baseUrl: string,
+  dontRememberCookie?: string | null
 ): Promise<SessionData> {
   // Parse cookie value - handle both Set-Cookie header format and simple "name=value" format
   let cookieName: string;
@@ -191,9 +198,15 @@ export async function fetchSessionWithCookie(
     throw new Error('session_token not found in cookie');
   }
 
+  const cookies = [`${cookieName}=${cookieValue}`];
+  const dontRemember = dontRememberCookie ? cookiePair(dontRememberCookie) : null;
+  if (dontRemember && dontRemember.name === NEON_AUTH_DONT_REMEMBER_COOKIE_NAME && dontRemember.value) {
+    cookies.push(`${dontRemember.name}=${dontRemember.value}`);
+  }
+
   const response = await fetch(`${baseUrl}/get-session`, {
     headers: {
-      Cookie: `${cookieName}=${cookieValue}`,
+      Cookie: cookies.join('; '),
     },
     signal: AbortSignal.timeout(3000), // 3s timeout
   });
@@ -210,4 +223,17 @@ export async function fetchSessionWithCookie(
   }
 
   return parseSessionData(body);
+}
+
+/**
+ * The name and value of a cookie given as "name=value" or as a Set-Cookie string, or null
+ * @internal
+ */
+function cookiePair(cookie: string): { name: string; value: string } | null {
+  const first = cookie.split(';')[0].trim();
+  const at = first.indexOf('=');
+  if (at <= 0) {
+    return null;
+  }
+  return { name: first.slice(0, at).trim(), value: first.slice(at + 1).trim() };
 }
