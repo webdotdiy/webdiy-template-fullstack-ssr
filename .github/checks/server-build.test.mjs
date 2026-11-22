@@ -1675,6 +1675,21 @@ export async function loader() {
     pieces: ['const user = await verifyAuthToken(request)'],
     tail: 'return user;',
   },
+  {
+    note: 'README.md',
+    where: 'hono',
+    pieces: ['requireAppAdmin(c)', 'requireRecentSignIn(c)'],
+    joiner: ', ',
+    wrap: (code) =>
+      `const [admin, recent] = await Promise.all([${code}]);\nif (admin instanceof Response) return admin;\nif (recent instanceof Response) return recent;`,
+    tail: 'return c.json({ admin: admin.userId, recent: recent.userId });',
+  },
+  {
+    note: 'README.md',
+    where: 'browser',
+    pieces: ['framedOutsidePreview()'],
+    wrap: (code) => `return ${code};`,
+  },
 ];
 
 /** Code in the notes that is not compiled here, each with its reason. */
@@ -1704,6 +1719,7 @@ function placeNoteCode() {
       "import { createDataClient } from '@/lib/neon-data';",
       "import { api } from '@/lib/api';",
       "import { loggedFetch } from '@/lib/fetch';",
+      "import { framedOutsidePreview } from '@/lib/framing';",
       "import { type RouteConfig, route } from '@react-router/dev/routes';",
       '',
     ],
@@ -1712,6 +1728,7 @@ function placeNoteCode() {
       "import { neon } from '@neondatabase/serverless';",
       "import { z } from 'zod';",
       "import { verifyAuthToken } from './neon-auth/require-user';",
+      "import { requireAppAdmin, requireRecentSignIn } from './neon-auth/app-admin';",
       '',
     ],
   };

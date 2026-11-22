@@ -1,0 +1,3 @@
+# WebDIY framing rule: other sites can't show this app's pages in a frame. WebDIY applies this block as written on the published site; remove the whole block to let other sites embed the app.
+/*
+  Content-Security-Policy: frame-ancestors 'self'

@@ -1,4 +1,8 @@
 import { handleAuthProxyRequest } from './vendor/proxy';
+import { parseCookies } from 'better-auth/cookies';
+import { NEON_AUTH_SESSION_DATA_COOKIE_NAME } from './vendor/constants';
+import { validateSessionData } from './vendor/session/validator';
+import { isStaleViewAs } from './app-admin';
 
 /*
  * First-party Neon Auth proxy mount (`/api/auth/*`).
@@ -47,5 +51,49 @@ export async function handleNeonAuth(request: Request, env: NeonAuthBindings): P
     return Response.json({ error: 'Missing auth path.' }, { status: 404 });
   }
 
-  return handleAuthProxyRequest({ request, path, baseUrl, cookieSecret });
+  // A "view as" session ends an hour after it began, whatever Neon's side says.
+  if (path === 'token' && (await cachedSessionIsStaleViewAs(request, cookieSecret))) {
+    return Response.json(null, { status: 401 });
+  }
+
+  const response = await handleAuthProxyRequest({ request, path, baseUrl, cookieSecret });
+
+  if (path === 'get-session' && request.method === 'GET' && (await answerIsStaleViewAs(response))) {
+    return Response.json(null);
+  }
+
+  return response;
+}
+
+async function cachedSessionIsStaleViewAs(
+  request: Request,
+  cookieSecret: string,
+): Promise<boolean> {
+  const cookie = parseCookies(request.headers.get('cookie') ?? '').get(
+    NEON_AUTH_SESSION_DATA_COOKIE_NAME,
+  );
+
+  if (!cookie) {
+    return false;
+  }
+
+  const cached = await validateSessionData(cookie, cookieSecret);
+
+  return Boolean(cached.valid && cached.payload?.session && isStaleViewAs(cached.payload.session));
+}
+
+async function answerIsStaleViewAs(response: Response): Promise<boolean> {
+  if (!response.ok || !(response.headers.get('content-type') ?? '').includes('application/json')) {
+    return false;
+  }
+
+  try {
+    const body = (await response.clone().json()) as {
+      session?: { impersonatedBy?: unknown; createdAt?: unknown };
+    } | null;
+
+    return Boolean(body?.session && isStaleViewAs(body.session));
+  } catch {
+    return false;
+  }
 }

@@ -1,7 +1,8 @@
-import { Hono } from 'hono';
+import { Hono, type MiddlewareHandler } from 'hono';
 import { cors } from 'hono/cors';
 import { createRequestHandler } from 'react-router';
 import { handleNeonAuth, type NeonAuthBindings } from './neon-auth';
+import { sameOriginWrites } from './same-origin';
 
 /*
  * Binding types stay structural (no Workers-only globals such as `Fetcher`):
@@ -25,7 +26,29 @@ type Bindings = NeonAuthBindings & {
  * Protect your own routes with `await verifyAuthToken(c.req.raw)` from
  * `./neon-auth/require-user`.
  */
+/*
+ * Every answer the Worker makes, pages included, refuses to be shown in
+ * another site's frame. It is added as a policy of its own, so a policy the
+ * app sets still holds. A WebSocket upgrade passes on untouched.
+ */
+const frameAncestorsSelf: MiddlewareHandler = async (c, next) => {
+  await next();
+
+  if (c.res.status === 101) {
+    return;
+  }
+
+  try {
+    c.res.headers.append('Content-Security-Policy', "frame-ancestors 'self'");
+  } catch {
+    c.res = new Response(c.res.body, c.res);
+    c.res.headers.append('Content-Security-Policy', "frame-ancestors 'self'");
+  }
+};
+
 const app = new Hono<{ Bindings: Bindings }>()
+  .use('*', frameAncestorsSelf)
+  .use('*', sameOriginWrites)
   .use('/api/*', cors())
   .get('/api/health', (c) => c.json({ ok: true }))
   .all('/api/auth/*', (c) => handleNeonAuth(c.req.raw, c.env));
