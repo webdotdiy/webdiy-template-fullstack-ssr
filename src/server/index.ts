@@ -1,5 +1,6 @@
 import { Hono, type MiddlewareHandler } from 'hono';
 import { cors } from 'hono/cors';
+import { HTTPException } from 'hono/http-exception';
 import { createRequestHandler } from 'react-router';
 import { handleNeonAuth, type NeonAuthBindings } from './neon-auth';
 import { ownOrigin, sameOriginWrites } from './same-origin';
@@ -54,11 +55,16 @@ const app = new Hono<{ Bindings: Bindings }>()
   .all('/api/auth/*', (c) => handleNeonAuth(c.req.raw, c.env));
 
 /*
- * A thrown error in an /api/* route: the stack goes to the dev server's log,
- * and only the dev server's answer carries it. A published app answers a
- * generic 500. An error on any other path is thrown on.
+ * An HTTPException below 500 (csrf()'s 403 among them) answers as it says, on
+ * any path. Any other thrown error in an /api/* route: the stack goes to the
+ * dev server's log, and only the dev server's answer carries it. A published
+ * app answers a generic 500. An error on any other path is thrown on.
  */
 app.onError((err, c) => {
+  if (err instanceof HTTPException && err.status < 500) {
+    return err.getResponse();
+  }
+
   // A page's error is React Router's and the dev server's to show; only /api/* answers JSON.
   if (!new URL(c.req.url).pathname.startsWith('/api/')) {
     throw err;
