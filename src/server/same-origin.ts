@@ -9,7 +9,7 @@ import type { MiddlewareHandler } from 'hono';
 //   its route; /api/auth/callback/* (a provider's post back) is skipped.
 // ownOrigin(request): the request URL's origin; inside the preview's box (a
 //   localhost URL or the box's own e2b address), https:// plus the
-//   X-Forwarded-Host WebDIY's proxy sets.
+//   X-WebDIY-Forwarded-Host WebDIY's preview proxy sets, else X-Forwarded-Host.
 // SIGN_IN_COOKIE_PREFIXES: add the prefix of any cookie this app's server reads
 //   to act for a person.
 
@@ -22,6 +22,32 @@ const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 const FRAME_DESTINATIONS = new Set(['iframe', 'frame', 'fencedframe']);
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 const E2B_BOX_HOST = /^\d{1,5}-[a-z0-9]{8,40}(?:-[a-z0-9]+)?\.e2b\.(?:app|dev)$/;
+const PREVIEW_HOST =
+  /^preview--[a-z0-9-]+\.(?:website\.diy|staging\.website\.diy|dev\.website\.diy|website\.test)$/;
+const PERCENT_BYTE = /%([0-9a-f]{2})/gi;
+const MAX_DECODES = 8;
+
+function holdsPreviewToken(search: string): boolean {
+  let text = search;
+
+  for (let round = 0; round <= MAX_DECODES; round += 1) {
+    if (text.toLowerCase().includes('webdiy-token')) {
+      return true;
+    }
+
+    const decoded = text.replace(PERCENT_BYTE, (_, hex: string) =>
+      String.fromCharCode(parseInt(hex, 16)),
+    );
+
+    if (decoded === text) {
+      return false;
+    }
+
+    text = decoded;
+  }
+
+  return true;
+}
 
 export function ownOrigin(request: Request): string {
   const url = new URL(request.url);
@@ -30,9 +56,18 @@ export function ownOrigin(request: Request): string {
     return url.origin;
   }
 
-  const forwarded = request.headers.get('x-forwarded-host')?.split(',')[0].trim().toLowerCase();
+  if (holdsPreviewToken(url.search)) {
+    return url.origin;
+  }
 
-  if (!forwarded) {
+  const forwarded = (
+    request.headers.get('x-webdiy-forwarded-host') ?? request.headers.get('x-forwarded-host')
+  )
+    ?.split(',')[0]
+    .trim()
+    .toLowerCase();
+
+  if (!forwarded || (forwarded !== url.host && !PREVIEW_HOST.test(forwarded))) {
     return url.origin;
   }
 
