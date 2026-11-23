@@ -2,7 +2,7 @@ import { Hono, type MiddlewareHandler } from 'hono';
 import { cors } from 'hono/cors';
 import { createRequestHandler } from 'react-router';
 import { handleNeonAuth, type NeonAuthBindings } from './neon-auth';
-import { sameOriginWrites } from './same-origin';
+import { ownOrigin, sameOriginWrites } from './same-origin';
 
 /*
  * Binding types stay structural (no Workers-only globals such as `Fetcher`):
@@ -94,5 +94,28 @@ const renderPage = createRequestHandler(
 
 app.all('*', (c) => renderPage(c.req.raw));
 
+/*
+ * Inside the preview's box the dev server hands the Worker the box's own
+ * address as the request URL. Every route gets the request with its URL on
+ * the origin ownOrigin(request) names instead, so React Router's action
+ * check, csrf(), redirects and links read the preview's address. The URL
+ * changes only when ownOrigin names another host (the published site's is
+ * its own). Build an absolute address from the request URL, never from Host
+ * or X-Forwarded-*.
+ */
+function ownRequest(request: Request): Request {
+  const url = new URL(request.url);
+  const own = new URL(ownOrigin(request));
+
+  return own.host === url.host
+    ? request
+    : new Request(`${own.origin}${url.pathname}${url.search}`, request);
+}
+
+type FetchArgs = Parameters<typeof app.fetch>;
+
 export type AppType = typeof app;
-export default app;
+export default {
+  fetch: (request: FetchArgs[0], env: FetchArgs[1], ctx: FetchArgs[2]) =>
+    app.fetch(ownRequest(request), env, ctx),
+};
