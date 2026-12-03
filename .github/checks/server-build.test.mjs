@@ -1745,6 +1745,26 @@ export async function loader() {
     wrap: (code) => `return [${code}];`,
   },
   {
+    note: 'src/server/rate-limit.ts',
+    where: 'hono',
+    head: 'const user = await verifyAuthToken(c.req.raw);',
+    pieces: [
+      "const refused = await limit(c, { name: 'contact', max: 5, per: '1m', userId: user?.sub });",
+      'if (refused) return refused;',
+    ],
+    tail: 'return c.json({ ok: true });',
+  },
+  {
+    note: 'src/server/rate-limit.ts',
+    where: 'server',
+    params: 'request: Request',
+    pieces: [
+      "const result = await checkLimit(request, { name: 'contact', max: 5, per: '1m' });",
+      'if (!result.ok) return { error: `Too many tries. Try again in ${result.retryAfter} seconds.` };',
+    ],
+    tail: 'return { ok: true };',
+  },
+  {
     note: 'src/server/env.ts',
     where: 'server-module',
     head: "import { requireEnv } from './env';",
@@ -1841,6 +1861,7 @@ function placeNoteCode() {
       "import { z } from 'zod';",
       "import { verifyAuthToken } from './neon-auth/require-user';",
       "import { requireAppAdmin, requireRecentSignIn } from './neon-auth/app-admin';",
+      "import { checkLimit, limit } from './rate-limit';",
       '',
     ],
   };

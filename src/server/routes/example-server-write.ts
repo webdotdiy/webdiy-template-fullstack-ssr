@@ -3,6 +3,7 @@ import { zValidator } from '@hono/zod-validator';
 import { neon } from '@neondatabase/serverless';
 import { z } from 'zod';
 import { verifyAuthToken } from '../neon-auth/require-user';
+import { limit } from '../rate-limit';
 
 /*
  * Pattern for a PRIVILEGED write: a server route the browser cannot bypass.
@@ -69,6 +70,10 @@ const exampleServerWrite = new Hono<{ Bindings: Bindings }>().post(
     if (!c.env.DATABASE_URL) {
       return c.json({ error: 'The database is not provisioned for this project yet.' }, 503);
     }
+
+    // At most 30 new tasks a minute for each person (src/server/rate-limit.ts).
+    const refused = await limit(c, { name: 'tasks', max: 30, per: '1m', userId: user.sub });
+    if (refused) return refused;
 
     const { projectId, title } = c.req.valid('json');
     const sql = neon(c.env.DATABASE_URL);
