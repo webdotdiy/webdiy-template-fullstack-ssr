@@ -14,6 +14,8 @@
 // so does an auth SDK the server evaluates to render a page (the SDK is imported in the browser only).
 // A fixture page with a clientLoader and a HydrateFallback checks that the browser's files for every route export
 // what the server rendered it with, so the server's HydrateFallback HTML is never left on the page.
+// A fixture page with an action is posted to on the preview box's own address, as WebDIY's preview proxy sends it,
+// and must run its action only for a post from the preview's page.
 // It also checks what the server does with errors (an /api/* route's error answers JSON, a page's error the
 // app's own error page, a server build that can't load is thrown on, an unknown path is not logged), the lint
 // rules against React Router 7 and Remix habits and against an auth call left without `await` (which
@@ -32,6 +34,9 @@ import { pathToFileURL } from 'node:url';
 const ROOT = path.resolve(import.meta.dirname, '..', '..');
 const BOT = 'Slackbot-LinkExpanding 1.0 (+https://api.slack.com/robots)';
 const LEFT_OUT = new Set(['node_modules', 'dist', '.react-router', '.wrangler', '.git', '.github']);
+
+// What the fixture page's action answers: only a run of the action puts it in an answer.
+const ACTION_RAN = 'check-action-ran';
 
 /** The fixture pages: each route file, its path, and what its page must say. */
 const PAGES = [
@@ -168,6 +173,34 @@ export default function CheckClientLoader({ loaderData }: { loaderData: { rows: 
           <li key={row}>{row}</li>
         ))}
       </ul>
+    </main>
+  );
+}
+`,
+  },
+  {
+    file: 'routes/check-action.tsx',
+    path: '/check-action',
+    title: 'Check action',
+    text: 'A page with an action',
+    source: `export function action() {
+  return { ran: '${ACTION_RAN}' };
+}
+
+export const meta = () => [
+  { title: 'Check action' },
+  { name: 'description', content: 'A page whose form posts to its action.' },
+  { property: 'og:title', content: 'Check action' },
+];
+
+export default function CheckAction({ actionData }: { actionData?: { ran: string } }) {
+  return (
+    <main>
+      <h1>A page with an action</h1>
+      <form method="post">
+        <button type="submit">Act</button>
+      </form>
+      {actionData ? <p>{actionData.ran}</p> : null}
     </main>
   );
 }
@@ -529,6 +562,83 @@ describe('the built Worker', () => {
         (l) => l.includes('[api] GET /api/check-throws failed:') && l.includes('check api failure'),
       ),
     );
+  });
+
+  // Inside the preview's box the dev server hands the Worker the box's own e2b address as the request URL, and
+  // WebDIY's preview proxy names the preview's host in X-WebDIY-Forwarded-Host. React Router refuses an action whose
+  // Origin isn't the request URL's origin, so a page action from the preview's page acts only while the Worker
+  // hands every route the request on ownOrigin(request).
+  test("a page action from the preview's page acts inside the box; from another site, or without WebDIY's header, it is refused; the published host is unchanged", async () => {
+    const { default: worker } = await import(pathToFileURL(serverEntry).href);
+    const BOX = 'http://5173-ibox0000000000000000.e2b.app';
+    const PREVIEW = 'preview--check-app.website.diy';
+    const PUBLISHED = 'https://check.example';
+    const OTHER = 'https://preview--other-app.website.diy';
+    const post = (base, p, headers) =>
+      worker.fetch(
+        new Request(`${base}${p}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/x-www-form-urlencoded', ...headers },
+          body: 'a=1',
+        }),
+        ASSETS_ENV,
+        CTX,
+      );
+    const ran = async (res) => res.status === 200 && (await res.text()).includes(ACTION_RAN);
+    // As the box receives a request: X-Forwarded-Host is the box's own address (e2b's edge removes the one the
+    // proxy sets, and the Vite plugin fills it from Host).
+    const inBox = (extra) => ({
+      'x-webdiy-forwarded-host': PREVIEW,
+      'x-forwarded-host': new URL(BOX).host,
+      ...extra,
+    });
+
+    await logged(async () => {
+      for (const p of ['/check-action', '/check-action.data']) {
+        assert.ok(
+          await ran(await post(BOX, p, inBox({ origin: `https://${PREVIEW}` }))),
+          `${p}: posted from the preview's page, the action runs`,
+        );
+
+        for (const origin of [OTHER, BOX, `https://${new URL(BOX).host}`, 'null']) {
+          assert.ok(
+            !(await ran(await post(BOX, p, inBox({ origin })))),
+            `${p}: posted from ${origin}, refused`,
+          );
+        }
+
+        assert.ok(
+          !(await ran(
+            await post(BOX, p, {
+              origin: `https://${PREVIEW}`,
+              'x-forwarded-host': new URL(BOX).host,
+            }),
+          )),
+          `${p}: without X-WebDIY-Forwarded-Host the preview's Origin is refused`,
+        );
+        assert.ok(
+          await ran(await post(PUBLISHED, p, { origin: PUBLISHED })),
+          `${p}: on the published host, posted from its own page, the action runs`,
+        );
+
+        for (const headers of [
+          { origin: `https://${PREVIEW}`, 'x-webdiy-forwarded-host': PREVIEW },
+          {
+            origin: OTHER,
+            'x-webdiy-forwarded-host': new URL(OTHER).host,
+            'x-forwarded-host': new URL(OTHER).host,
+          },
+        ]) {
+          assert.ok(
+            !(await ran(await post(PUBLISHED, p, headers))),
+            `${p}: on the published host the forwarded headers are never read (${headers.origin})`,
+          );
+        }
+      }
+
+      // A document post refused by React Router's own check answers 400.
+      assert.equal((await post(BOX, '/check-action', inBox({ origin: OTHER }))).status, 400);
+    });
   });
 
   test('a page render never loads the auth SDK: it is in the build only behind a browser-only import', () => {
