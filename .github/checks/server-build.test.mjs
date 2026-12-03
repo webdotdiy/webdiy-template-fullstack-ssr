@@ -1760,7 +1760,7 @@ export async function loader() {
     params: 'request: Request',
     pieces: [
       "const result = await checkLimit(request, { name: 'contact', max: 5, per: '1m' });",
-      'if (!result.ok) return { error: `Too many tries. Try again in ${result.retryAfter} seconds.` };',
+      'if (!result.ok) return { error: `Too many tries. Try again in ${retryAfterWords(result.retryAfter)}.` };',
     ],
     tail: 'return { ok: true };',
   },
@@ -1861,7 +1861,7 @@ function placeNoteCode() {
       "import { z } from 'zod';",
       "import { verifyAuthToken } from './neon-auth/require-user';",
       "import { requireAppAdmin, requireRecentSignIn } from './neon-auth/app-admin';",
-      "import { checkLimit, limit } from './rate-limit';",
+      "import { checkLimit, limit, retryAfterWords } from './rate-limit';",
       '',
     ],
   };

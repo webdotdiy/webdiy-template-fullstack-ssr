@@ -8,7 +8,8 @@
 // on a real Postgres: the check makes a throwaway cluster (initdb, a Unix socket only, no TCP port), applies
 // RATE_LIMIT_TABLE_SQL as the owner, and sends RATE_LIMIT_HIT_SQL as `app_rw` with psql's \bind, exactly the text
 // and parameters the file sends. Postgres is found through RATE_LIMIT_PG_BIN, Homebrew's postgresql@17 or @16, or
-// PATH; without one the database tests are skipped (and say so).
+// PATH; without one the database tests are skipped (and say so), unless RATE_LIMIT_REQUIRE_PG=1, which a gate that
+// must prove the counts sets: then a missing Postgres fails the run.
 import { after, before, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
@@ -164,9 +165,41 @@ describe('the rules that need no database', () => {
     assert.equal(await hash(SECRET, ['contact', 'ip', 'v4:203.0.113.7']), base);
   });
 
-  // @webdiy/app's app.limits pins these same three (packages/app/test/limits.spec.ts in the templates repository),
+  test('a wait is said in seconds, minutes, hours or days, never shorter than it is', () => {
+    const said = {
+      1: '1 second',
+      2: '2 seconds',
+      90: '90 seconds',
+      91: '2 minutes',
+      120: '2 minutes',
+      5400: '90 minutes',
+      5401: '2 hours',
+      86400: '24 hours',
+      172800: '48 hours',
+      172801: '3 days',
+      604800: '7 days',
+    };
+
+    for (const [seconds, words] of Object.entries(said)) {
+      assert.equal(rl.retryAfterWords(Number(seconds)), words, seconds);
+    }
+
+    assert.equal(
+      rl.RATE_LIMIT_WORDS_DRAFT.over(86400),
+      'Too many requests. Try again in 24 hours.',
+    );
+    assert.equal(rl.RATE_LIMIT_WORDS_DRAFT.over(1), 'Too many requests. Try again in 1 second.');
+  });
+
+  test('a limit counts in a row of its own name, window and max', () => {
+    assert.equal(rl.limitBucket('contact', 60, 5), 'contact:60:5');
+    assert.notEqual(rl.limitBucket('contact', 60, 5), rl.limitBucket('contact', 3600, 5));
+    assert.notEqual(rl.limitBucket('contact', 60, 5), rl.limitBucket('contact', 60, 20));
+  });
+
+  // @webdiy/app's app.limits pins these same four (packages/app/test/limits.spec.ts in the templates repository),
   // so an app keeps its counts when it moves from this file to the SDK: change both or neither.
-  test("the table, the statement and a key are the ones @webdiy/app's limits use", async () => {
+  test("the table, the statement, a key and a check's parameters are the ones @webdiy/app's limits use", async () => {
     const { createHash } = await import('node:crypto');
     const sha256 = (text) => createHash('sha256').update(text).digest('hex');
 
@@ -181,6 +214,23 @@ describe('the rules that need no database', () => {
     assert.equal(
       await rl.keyHash(SECRET, ['contact', 'ip', 'v4:203.0.113.7']),
       '6c2fc9e849fa2ace2e1221cb8ab83fa608a556c779bf3853cb04beb803119a16',
+    );
+
+    // What one check sends with the statement: the bucket, the keys' hashes, the window and max.
+    let sent = null;
+    globalThis.__rateLimitCheck.env = {
+      DATABASE_URL: 'postgres://check',
+      NEON_AUTH_COOKIE_SECRET: SECRET,
+    };
+    globalThis.__rateLimitCheck.query = (_url, _text, params) => {
+      sent = params;
+      return [{ result: { counted: [1], retryAfter: 60 } }];
+    };
+    await rl.checkLimit(from('203.0.113.7'), { name: 'contact', max: 5, per: '1m' });
+    assert.equal(sent[0], 'contact:60:5');
+    assert.equal(
+      sha256(JSON.stringify(sent)),
+      '9614633ae11d9d6b6768a49df56dc7775c7aade328f56d7f114d87430d6be796',
     );
   });
 
@@ -239,10 +289,11 @@ function findPostgres() {
 }
 
 const PG_BIN = findPostgres();
+const PG_REQUIRED = process.env.RATE_LIMIT_REQUIRE_PG === '1';
 
 describe(
   'the counts, on a real Postgres',
-  { skip: PG_BIN ? false : 'no Postgres found (set RATE_LIMIT_PG_BIN)' },
+  { skip: PG_BIN || PG_REQUIRED ? false : 'no Postgres found (set RATE_LIMIT_PG_BIN)' },
   () => {
     let dataDir;
     let socketDir;
@@ -298,6 +349,7 @@ describe(
     }
 
     before(() => {
+      assert.ok(PG_BIN, 'RATE_LIMIT_REQUIRE_PG=1 and no Postgres found (set RATE_LIMIT_PG_BIN)');
       // A Unix socket's path is short (about 100 bytes): the socket folder goes under /tmp when TMPDIR is long.
       const base = os.tmpdir().length > 60 ? '/tmp' : os.tmpdir();
       socketDir = fs.mkdtempSync(path.join(base, 'rl-'));
@@ -428,7 +480,9 @@ describe(
         'another name too',
       );
 
-      const [hits] = await psql("select max(hits) from rate_limit_hits where bucket = 'contact';");
+      const [hits] = await psql(
+        "select max(hits) from rate_limit_hits where bucket = 'contact:60:3';",
+      );
       assert.equal(Number(hits), 4, 'a key over max is not written again (it stops at max + 1)');
     });
 
@@ -503,6 +557,30 @@ describe(
       );
     });
 
+    test('two limits on one name count apart, even when their windows start together', async () => {
+      await awayFromMinuteEdge();
+      const minute = { name: 'layered', max: 2, per: '1m' };
+      const hour = { name: 'layered', max: 3, per: '1h' };
+      const ok = async (options) => (await rl.checkLimit(from('192.0.2.80'), options)).ok;
+
+      assert.equal(await ok(minute), true);
+      assert.equal(await ok(hour), true);
+      assert.equal(await ok(minute), true);
+      assert.equal(await ok(hour), true);
+      assert.equal(await ok(minute), false, "the minute's third is refused, counting only its own");
+      assert.equal(
+        await ok(hour),
+        true,
+        "the hour's third goes through: the minute's calls are not its",
+      );
+      assert.equal(await ok(hour), false);
+
+      const rows = await psql(
+        "select bucket || ' ' || hits || ' ' || extract(epoch from expires_at - window_start)::int from rate_limit_hits where bucket like 'layered:%' order by bucket;",
+      );
+      assert.deepEqual(rows, ['layered:3600:3 4 3600', 'layered:60:2 3 60']);
+    });
+
     test('a new window starts the count again', async () => {
       await awayFromMinuteEdge();
       const options = { name: 'window', max: 1, per: '1m' };
@@ -511,7 +589,7 @@ describe(
       assert.equal((await rl.checkLimit(from('192.0.2.60'), options)).ok, false);
       // The stored window moved a minute back, as if a minute had passed.
       await psql(
-        "update rate_limit_hits set window_start = window_start - interval '1 minute', expires_at = expires_at - interval '1 minute' where bucket = 'window';",
+        "update rate_limit_hits set window_start = window_start - interval '1 minute', expires_at = expires_at - interval '1 minute' where bucket = 'window:60:1';",
       );
       assert.equal((await rl.checkLimit(from('192.0.2.60'), options)).ok, true);
     });

@@ -13,10 +13,12 @@ import { neon } from '@neondatabase/serverless';
  * `refused` is a 429 answer with Retry-After, or null when the request may go
  * on. In a page's action, read the result instead:
  *   const result = await checkLimit(request, { name: 'contact', max: 5, per: '1m' });
- *   if (!result.ok) return { error: `Too many tries. Try again in ${result.retryAfter} seconds.` };
+ *   if (!result.ok) return { error: `Too many tries. Try again in ${retryAfterWords(result.retryAfter)}.` };
  *
  * Options:
  *   - name: one per form or route (lower-case letters, digits, - and _).
+ *     Two limits on one form (5 a minute and 20 an hour) may share a name:
+ *     each window and max keeps its own count.
  *   - max and per: `per` is a window such as '10s', '1m', '1h' or '1d'.
  *     Windows are fixed (a new one starts on the minute, the hour, the day).
  *   - userId: the signed-in caller's id, `user.sub`. With it the count is
@@ -38,7 +40,8 @@ import { neon } from '@neondatabase/serverless';
  * create_rate_limit_hits). Until then every check counts as unavailable, and
  * the server log says the table is missing. Row-Level Security is on with a
  * policy for `app_rw` only, so signed-in visitors can't read or reset their
- * counts through the Data API.
+ * counts through the Data API. Outside WebDIY, write the role your
+ * DATABASE_URL connects as in place of app_rw.
  *
  * Addresses are never stored: each key is a keyed hash (made with
  * NEON_AUTH_COOKIE_SECRET). Old windows are deleted a few at a time by later
@@ -62,8 +65,8 @@ export const RATE_LIMIT_TABLE_SQL = [
 /*
  * One statement per check: it deletes up to 20 expired rows, counts this
  * request in each of its keys' current windows (a key already over `max`
- * isn't written again), and says how long the window has left. $1 bucket,
- * $2 the keys' hashes, $3 the window in seconds, $4 max.
+ * isn't written again), and says how long the window has left. $1 the
+ * bucket (limitBucket), $2 the keys' hashes, $3 the window in seconds, $4 max.
  */
 export const RATE_LIMIT_HIT_SQL = [
   'with win as (',
@@ -103,10 +106,33 @@ export type LimitResult =
 
 /* The words a visitor reads when a limit refuses them. */
 export const RATE_LIMIT_WORDS_DRAFT = {
-  over: (seconds: number) =>
-    `Too many requests. Try again in ${seconds} ${seconds === 1 ? 'second' : 'seconds'}.`,
+  over: (seconds: number) => `Too many requests. Try again in ${retryAfterWords(seconds)}.`,
   unavailable: "This can't be done right now. Try again in a moment.",
+  units: { second: 'second', minute: 'minute', hour: 'hour', day: 'day' },
 };
+
+/**
+ * A wait in words, never shorter than the real one: seconds up to 90, then
+ * minutes up to 90, then hours up to 48, then days ('2 minutes', '24 hours').
+ */
+export function retryAfterWords(seconds: number): string {
+  const { units } = RATE_LIMIT_WORDS_DRAFT;
+  const count = (n: number, unit: string) => `${n} ${unit}${n === 1 ? '' : 's'}`;
+
+  if (seconds <= 90) {
+    return count(seconds, units.second);
+  }
+
+  if (seconds <= 90 * 60) {
+    return count(Math.ceil(seconds / 60), units.minute);
+  }
+
+  if (seconds <= 48 * 3600) {
+    return count(Math.ceil(seconds / 3600), units.hour);
+  }
+
+  return count(Math.ceil(seconds / 86400), units.day);
+}
 
 const NAME = /^[a-z0-9][a-z0-9_-]{0,62}$/;
 const WINDOW = /^([1-9]\d{0,5})(s|m|h|d)$/;
@@ -129,6 +155,15 @@ export function windowSeconds(per: string): number {
   }
 
   return seconds;
+}
+
+/**
+ * The row a limit counts in: its name, window and max together, so two limits
+ * sharing a name (5 a minute and 20 an hour) never count in one row, even
+ * when their windows start at the same moment.
+ */
+export function limitBucket(name: string, seconds: number, max: number): string {
+  return `${name}:${seconds}:${max}`;
 }
 
 function checkOptions(options: LimitOptions): number {
@@ -280,7 +315,7 @@ export async function checkLimit(request: Request, options: LimitOptions): Promi
     const hashes = await Promise.all(keys.map((parts) => keyHash(secret, parts)));
     const sql = neon(url);
     const rows = (await sql.query(RATE_LIMIT_HIT_SQL, [
-      options.name,
+      limitBucket(options.name, seconds, options.max),
       hashes,
       seconds,
       options.max,
