@@ -426,7 +426,9 @@ const BROWSER_EXPORTS = [
 ];
 
 function makeCopy(prefix) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  // Its real path: eslint reports files by theirs, and macOS's temporary folders are reached through /var and /tmp,
+  // which are links.
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
   copyTemplate(ROOT, dir);
   fs.symlinkSync(path.join(ROOT, 'node_modules'), path.join(dir, 'node_modules'), 'dir');
 
