@@ -25,12 +25,15 @@ const E2B_BOX_HOST = /^\d{1,5}-[a-z0-9]{8,40}(?:-[a-z0-9]+)?\.e2b\.(?:app|dev)$/
 const PREVIEW_HOST =
   /^preview--[a-z0-9-]+\.(?:website\.diy|staging\.website\.diy|dev\.website\.diy|website\.test)$/;
 const PERCENT_BYTE = /%([0-9a-f]{2})/gi;
+const URL_DROPPED = /[\t\n\r]/g;
 const MAX_DECODES = 8;
 
 function holdsPreviewToken(search: string): boolean {
   let text = search;
 
   for (let round = 0; round <= MAX_DECODES; round += 1) {
+    text = text.replace(URL_DROPPED, '');
+
     if (text.toLowerCase().includes('webdiy-token')) {
       return true;
     }
