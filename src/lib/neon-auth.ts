@@ -73,9 +73,10 @@ function isBrowser(): boolean {
 }
 
 async function makeAuthClient() {
+  // The adapter's own entry: the package's main React entry also holds Neon's whole sign-in UI library.
   const [{ createAuthClient }, { BetterAuthReactAdapter }] = await Promise.all([
     import('@neondatabase/neon-js/auth'),
-    import('@neondatabase/neon-js/auth/react'),
+    import('@neondatabase/neon-js/auth/react/adapters'),
   ]);
 
   // The client needs an absolute address: this page's origin, then the proxy's path.

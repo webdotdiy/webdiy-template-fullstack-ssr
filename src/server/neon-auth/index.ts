@@ -1,6 +1,9 @@
 import { handleAuthProxyRequest } from './vendor/proxy';
 import { parseCookies } from 'better-auth/cookies';
-import { NEON_AUTH_SESSION_DATA_COOKIE_NAME } from './vendor/constants';
+import {
+  NEON_AUTH_SESSION_COOKIE_NAME,
+  NEON_AUTH_SESSION_DATA_COOKIE_NAME,
+} from './vendor/constants';
 import { validateSessionData } from './vendor/session/validator';
 import { isStaleViewAs } from './app-admin';
 
@@ -51,6 +54,13 @@ export async function handleNeonAuth(request: Request, env: NeonAuthBindings): P
     return Response.json({ error: 'Missing auth path.' }, { status: 404 });
   }
 
+  // A visitor with no session cookie and no bearer token is signed out, and Neon Auth answers null for
+  // that without looking anything up. Answering it here keeps every signed-out page view from waiting on
+  // a round trip to the database's region, and from waking the database when it has scaled to zero.
+  if (path === 'get-session' && request.method === 'GET' && carriesNoSession(request)) {
+    return Response.json(null);
+  }
+
   // A "view as" session ends an hour after it began, whatever Neon's side says.
   if (path === 'token' && (await cachedSessionIsStaleViewAs(request, cookieSecret))) {
     return Response.json(null, { status: 401 });
@@ -63,6 +73,18 @@ export async function handleNeonAuth(request: Request, env: NeonAuthBindings): P
   }
 
   return response;
+}
+
+/*
+ * Whether a request can carry no session: no Authorization header (a bearer token is a session too) and
+ * no session token cookie. The cookie test is the vendored session cache's own (a name that merely holds
+ * the token cookie's name counts as one), so whatever it would look up still goes to Neon.
+ */
+function carriesNoSession(request: Request): boolean {
+  return (
+    !request.headers.has('authorization') &&
+    !(request.headers.get('cookie') ?? '').includes(NEON_AUTH_SESSION_COOKIE_NAME)
+  );
 }
 
 async function cachedSessionIsStaleViewAs(

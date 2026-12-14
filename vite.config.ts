@@ -43,6 +43,7 @@ export default defineConfig(
         'hono/client',
         '@neondatabase/neon-js/auth',
         '@neondatabase/neon-js/auth/react',
+        '@neondatabase/neon-js/auth/react/adapters',
         '@neondatabase/postgrest-js',
         '@radix-ui/react-accordion',
         '@radix-ui/react-alert-dialog',

@@ -14,6 +14,7 @@
 // so does an auth SDK the server evaluates to render a page (the SDK is imported in the browser only).
 // A fixture page with a clientLoader and a HydrateFallback checks that the browser's files for every route export
 // what the server rendered it with, so the server's HydrateFallback HTML is never left on the page.
+// A signed-out session read (no session cookie, no bearer token) is answered by the Worker, never by Neon Auth.
 // A fixture page with an action is posted to on the preview box's own address, as WebDIY's preview proxy sends it,
 // and must run its action only for a post from the preview's page.
 // It also checks what the server does with errors (an /api/* route's error answers JSON, a page's error the
@@ -716,6 +717,80 @@ describe('the built Worker', () => {
     const health = await call('/api/health');
     assert.equal(health.status, 200);
     assert.deepEqual(await health.json(), { ok: true });
+  });
+
+  // A signed-out visitor's session read is answered by the Worker: Neon Auth would answer null for it, after a
+  // round trip to the database's region that also wakes a database scaled to zero. Anything that could carry a
+  // session (the token cookie, a bearer token) still goes to Neon, and so does every other auth path.
+  test('a signed-out GET /api/auth/get-session answers null without calling Neon Auth; one that could carry a session goes to Neon', async () => {
+    const { default: worker } = await import(pathToFileURL(serverEntry).href);
+    const env = {
+      ...ASSETS_ENV,
+      NEON_AUTH_COOKIE_SECRET: 'check-secret-check-secret-check-secret',
+    };
+    const UPSTREAM = 'https://auth.check.invalid/neondb/auth/';
+    const realFetch = globalThis.fetch;
+    let upstream = [];
+    globalThis.fetch = async (input) => {
+      upstream.push(String(input instanceof Request ? input.url : input));
+
+      return Response.json(null);
+    };
+    const call = async (p, headers = {}, callEnv = env) => {
+      upstream = [];
+      const res = await worker.fetch(
+        new Request(`https://check.example${p}`, { headers }),
+        callEnv,
+        CTX,
+      );
+
+      return {
+        status: res.status,
+        type: res.headers.get('content-type') ?? '',
+        body: await res.text(),
+        upstream,
+      };
+    };
+
+    try {
+      for (const headers of [
+        {},
+        { cookie: 'theme=dark' },
+        {
+          cookie:
+            '__Secure-neon-auth.local.session_data=stale; __Secure-neon-auth.dont_remember=true',
+        },
+      ]) {
+        const res = await call('/api/auth/get-session', headers);
+        assert.equal(res.status, 200, JSON.stringify(headers));
+        assert.match(res.type, /^application\/json/);
+        assert.equal(res.body, 'null');
+        assert.deepEqual(res.upstream, [], `went to Neon with ${JSON.stringify(headers)}`);
+      }
+
+      for (const headers of [
+        { cookie: '__Secure-neon-auth.session_token=check-token' },
+        { cookie: 'a=1; __Secure-neon-auth.session_token_multi-x=check-token' },
+        { authorization: 'Bearer check-token' },
+      ]) {
+        const res = await call('/api/auth/get-session', headers);
+        assert.ok(
+          res.upstream.some((url) => url.startsWith(`${UPSTREAM}get-session`)),
+          `did not go to Neon with ${JSON.stringify(headers)}: ${JSON.stringify(res.upstream)}`,
+        );
+      }
+
+      // Every other auth path goes to Neon, signed out or not.
+      const token = await call('/api/auth/token');
+      assert.deepEqual(token.upstream, [`${UPSTREAM}token`]);
+
+      // Before the database is turned on, the read answers 501 as every auth path does.
+      const off = await call('/api/auth/get-session', {}, ASSETS_ENV);
+      assert.equal(off.status, 501);
+      assert.deepEqual(off.upstream, []);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
   });
 
   test('served by wrangler dev', async () => {
