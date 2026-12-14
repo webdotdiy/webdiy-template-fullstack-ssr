@@ -1,6 +1,7 @@
 import { handleAuthProxyRequest } from './vendor/proxy';
 import { parseCookies } from 'better-auth/cookies';
 import {
+  NEON_AUTH_COOKIE_PREFIX,
   NEON_AUTH_SESSION_COOKIE_NAME,
   NEON_AUTH_SESSION_DATA_COOKIE_NAME,
 } from './vendor/constants';
@@ -76,14 +77,26 @@ export async function handleNeonAuth(request: Request, env: NeonAuthBindings): P
 }
 
 /*
- * Whether a request can carry no session: no Authorization header (a bearer token is a session too) and
- * no session token cookie. The cookie test is the vendored session cache's own (a name that merely holds
- * the token cookie's name counts as one), so whatever it would look up still goes to Neon.
+ * Whether a request can carry no session: no Authorization header (a bearer token is a session too), no
+ * session token cookie, and no OAuth sign-in to finish. The cookie test is the vendored session cache's
+ * own (a name that merely holds the token cookie's name counts as one), so whatever it would look up still
+ * goes to Neon. A social sign-in ends with the browser reading get-session with the
+ * `neon_auth_session_verifier` parameter and the challenge cookie Neon set when it began, and no token
+ * yet: Neon redeems the two for the session and sets its token cookie, so either one sends the read to
+ * Neon. The challenge test is a prefix that holds both of that cookie's names: Neon names it
+ * `session_challange` and is moving to `session_challenge`.
  */
+const OAUTH_VERIFIER_PARAM = 'neon_auth_session_verifier';
+const OAUTH_CHALLENGE_COOKIE_PREFIX = `${NEON_AUTH_COOKIE_PREFIX}.session_chall`;
+
 function carriesNoSession(request: Request): boolean {
+  const cookies = request.headers.get('cookie') ?? '';
+
   return (
     !request.headers.has('authorization') &&
-    !(request.headers.get('cookie') ?? '').includes(NEON_AUTH_SESSION_COOKIE_NAME)
+    !cookies.includes(NEON_AUTH_SESSION_COOKIE_NAME) &&
+    !cookies.includes(OAUTH_CHALLENGE_COOKIE_PREFIX) &&
+    !new URL(request.url).searchParams.has(OAUTH_VERIFIER_PARAM)
   );
 }
 
