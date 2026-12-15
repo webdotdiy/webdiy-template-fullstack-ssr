@@ -15,7 +15,7 @@
 // A fixture page with a clientLoader and a HydrateFallback checks that the browser's files for every route export
 // what the server rendered it with, so the server's HydrateFallback HTML is never left on the page.
 // A signed-out session read (no session cookie, no bearer token, no social sign-in to finish) is answered by the
-// Worker, never by Neon Auth.
+// Worker, never by Neon Auth; the two social sign-in names that let a read through are the installed auth package's own.
 // A fixture page with an action is posted to on the preview box's own address, as WebDIY's preview proxy sends it,
 // and must run its action only for a post from the preview's page.
 // It also checks what the server does with errors (an /api/* route's error answers JSON, a page's error the
@@ -1179,6 +1179,59 @@ describe('the server and browser helpers', () => {
     } finally {
       globalThis.fetch = realFetch;
     }
+  });
+});
+
+// The Worker's signed-out answer lets a session read through when it carries a social sign-in to finish: the verifier
+// parameter or the challenge cookie. Both names are written out in src/server/neon-auth/index.ts, so a rename in the
+// installed @neondatabase/auth (which the browser's client copies the verifier from) would let every check above pass
+// while each social sign-in came back signed out. This reads the names the installed package itself uses.
+describe('the social sign-in names', () => {
+  const source = fs.readFileSync(path.join(ROOT, 'src/server/neon-auth/index.ts'), 'utf8');
+  const vendored = fs.readFileSync(path.join(ROOT, 'src/server/neon-auth/vendor/constants.ts'), 'utf8');
+  const one = (text, pattern, what) => {
+    const found = [...text.matchAll(pattern)].map((m) => m[1]);
+
+    assert.equal(new Set(found).size, 1, `${what}: expected one value, found ${JSON.stringify(found)}`);
+
+    return found[0];
+  };
+
+  /** Every .mjs file of the installed @neondatabase/auth, the one the browser's auth client loads. */
+  function installedAuthSources() {
+    const neonJs = fs.realpathSync(path.join(ROOT, 'node_modules/@neondatabase/neon-js'));
+    const auth = fs.realpathSync(path.join(neonJs, '..', 'auth'));
+    const dist = path.join(auth, 'dist');
+    const files = fs.readdirSync(dist, { recursive: true }).filter((rel) => rel.endsWith('.mjs'));
+
+    assert.ok(files.length > 0, `no .mjs files under ${dist}`);
+
+    return files.map((rel) => fs.readFileSync(path.join(dist, rel), 'utf8')).join('\n');
+  }
+
+  test("the verifier parameter and the challenge cookie's prefix are the installed package's own", () => {
+    const installed = installedAuthSources();
+    const verifier = one(source, /const OAUTH_VERIFIER_PARAM = '([^']+)';/g, 'the template verifier parameter');
+    const suffix = one(
+      source,
+      /const OAUTH_CHALLENGE_COOKIE_PREFIX = `\$\{NEON_AUTH_COOKIE_PREFIX\}(\.[^`]+)`;/g,
+      "the template challenge cookie's suffix",
+    );
+    const prefix = one(vendored, /export const NEON_AUTH_COOKIE_PREFIX = '([^']+)';/g, 'the vendored cookie prefix');
+
+    assert.equal(
+      one(installed, /const NEON_AUTH_SESSION_VERIFIER_PARAM_NAME = "([^"]+)";/g, 'the installed verifier parameter'),
+      verifier,
+    );
+    assert.equal(one(installed, /const NEON_AUTH_COOKIE_PREFIX = "([^"]+)";/g, 'the installed cookie prefix'), prefix);
+
+    const challenge = one(
+      installed,
+      /const NEON_AUTH_SESSION_CHALLENGE_COOKIE_NAME = `\$\{NEON_AUTH_COOKIE_PREFIX\}(\.[^`]+)`;/g,
+      'the installed challenge cookie',
+    );
+
+    assert.ok(challenge.startsWith(suffix), `the installed challenge cookie ${challenge} does not start with ${suffix}`);
   });
 });
 
