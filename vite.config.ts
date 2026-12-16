@@ -63,5 +63,5 @@ export default defineConfig(
       ],
     },
   },
-  { cloudflare: { viteEnvironment: { name: 'ssr' } } },
+  { cloudflare: { viteEnvironment: { name: 'ssr' }, inspectorPort: false } },
 );
