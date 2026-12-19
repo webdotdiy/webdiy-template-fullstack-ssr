@@ -16,7 +16,10 @@ import { useSyncExternalStore } from 'react';
  *
  *   In a component (it renders on the server too):
  *     const { data, isPending, error } = useAuthSession();
- *     // isPending: true on the server and until the browser has asked.
+ *     // isPending: true on the server and until the browser's first answer.
+ *     //   When the page comes back into view the session is read again, and
+ *     //   a signed-out answer stays meanwhile, so a half-filled sign-in form
+ *     //   keeps its step and code.
  *     // data: null when signed out; else { user, session }, with
  *     //   data.user.id (text, the same value as auth.user_id() in SQL),
  *     //   data.user.email, data.user.name.
@@ -29,7 +32,11 @@ import { useSyncExternalStore } from 'react';
  *     // A refused request (a wrong password, a taken email, or /api/auth
  *     // answering 501 before the database is turned on) throws: wrap the
  *     // call in try/catch and show error.message. useAuthSession() follows a
- *     // sign-in or sign-out by itself.
+ *     // sign-in or sign-out by itself, a moment after the await: right after
+ *     // `await auth.signIn...` its data is still null. So leave the sign-in
+ *     // page once useAuthSession().data is set (in an effect), never straight
+ *     // after the await, or a page that checks the session sends the person
+ *     // back to sign in.
  *
  *   For the Data API or this app's own protected /api/* routes:
  *     const token = await getAuthToken(); // null when signed out
@@ -80,9 +87,13 @@ async function makeAuthClient() {
   ]);
 
   // The client needs an absolute address: this page's origin, then the proxy's path.
-  return createAuthClient(new URL('/api/auth', window.location.origin).toString(), {
+  const made = createAuthClient(new URL('/api/auth', window.location.origin).toString(), {
     adapter: BetterAuthReactAdapter(),
   });
+
+  watchReturns(made);
+
+  return made;
 }
 
 export type AuthClient = Awaited<ReturnType<typeof makeAuthClient>>;
@@ -166,9 +177,87 @@ function subscribeToSession(onChange: () => void): () => void {
   };
 }
 
+/*
+ * Better Auth reads the session again each time the page comes back into view
+ * (or the network comes back), and while signed out it marks that read pending
+ * again: better-auth issue #12074. A component that shows a placeholder while
+ * pending would then unmount a sign-in form on every return to the tab, losing
+ * its step and the code typed so far. So while signed out, a read started by
+ * a return keeps the last answer until the new one arrives. Every other read,
+ * the one after a sign-in included, stays pending, so a guarded page waits for
+ * the new session instead of sending the person back to sign in.
+ *
+ * Remove this (readSession returns the store's value as it is) once the
+ * installed better-auth carries better-auth PR #12778, which marks such reads
+ * isRefetching instead; .github/checks/session.test.mjs fails when it does.
+ */
+const RETURN_READ_MS = 1000;
+
+let returning = false;
+let returnReadAt = Number.NEGATIVE_INFINITY;
+let lastSettled: AuthSession | undefined;
+let holdLastSettled = false;
+let decidedFor: AuthSession | undefined;
+
+interface SignalStore {
+  listen(onChange: () => void): () => void;
+}
+
+function watchReturns(made: AuthClient): void {
+  const returned = () => {
+    returning = true;
+    setTimeout(() => {
+      returning = false;
+    }, 0);
+  };
+
+  // Capture: these run before Better Auth's own listeners for the same event.
+  document.addEventListener(
+    'visibilitychange',
+    () => {
+      if (document.visibilityState === 'visible') {
+        returned();
+      }
+    },
+    true,
+  );
+  window.addEventListener('online', returned, true);
+
+  // Better Auth starts a read by flipping this signal. Flipped while a return is
+  // being handled, the read is the return's; a return Better Auth skips (it
+  // reads at most once in five seconds) flips nothing and marks no read.
+  (made.$store.atoms.$sessionSignal as unknown as SignalStore).listen(() => {
+    if (returning) {
+      returnReadAt = Date.now();
+    }
+  });
+}
+
+function settledSession(current: AuthSession): AuthSession {
+  if (!current.isPending) {
+    lastSettled = current;
+
+    return current;
+  }
+
+  if (!lastSettled) {
+    return current;
+  }
+
+  // Better Auth makes one pending value per read: decide once for each, and let
+  // a return mark only the first read after it.
+  if (current !== decidedFor) {
+    decidedFor = current;
+    holdLastSettled = lastSettled.data === null && Date.now() - returnReadAt < RETURN_READ_MS;
+    returnReadAt = Number.NEGATIVE_INFINITY;
+  }
+
+  return holdLastSettled ? lastSettled : current;
+}
+
 function readSession(): AuthSession {
   if (client) {
-    return sessionStore(client).get();
+    return settledSession(sessionStore(client).get());
   }
 
   return loadFailure ?? SERVER_SESSION;
@@ -181,7 +270,8 @@ function readServerSession(): AuthSession {
 /**
  * The session, in any component. On the server and during hydration it is
  * signed out and pending; in the browser it then follows the auth client
- * (the first read asks `/api/auth/get-session`).
+ * (the first read asks `/api/auth/get-session`), keeping a signed-out answer
+ * while a read started by a return to the page is under way.
  */
 export function useAuthSession(): AuthSession {
   return useSyncExternalStore(subscribeToSession, readSession, readServerSession);
