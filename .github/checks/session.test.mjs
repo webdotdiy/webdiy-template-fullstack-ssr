@@ -208,6 +208,8 @@ describe('the session while the browser reads it again', () => {
       first,
       'the last answer, the same object, while the read is under way',
     );
+    // React reads the snapshot more than once per change: a second read of the same pending value gives the same answer.
+    assert.equal(auth.checkReadSession(), first, 'the same answer when it is read again');
 
     await answer('/api/auth/get-session', null);
     await until('the read to end', () => !client.$store.atoms.session.get().isRefetching);

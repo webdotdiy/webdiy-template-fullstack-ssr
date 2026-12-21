@@ -26,10 +26,10 @@ import { useSyncExternalStore } from 'react';
  *
  *   In an event handler, an effect or a clientLoader (browser only):
  *     const auth = await getAuthClient();
- *     await auth.signUp.email({ email, password, name });
- *     await auth.signIn.email({ email, password });
+ *     await auth.emailOtp.sendVerificationOtp({ email, type: 'sign-in' });
+ *     await auth.signIn.emailOtp({ email, otp }); // the 6-digit code from the email
  *     await auth.signOut();
- *     // A refused request (a wrong password, a taken email, or /api/auth
+ *     // A refused request (a wrong or expired code, or /api/auth
  *     // answering 501 before the database is turned on) throws: wrap the
  *     // call in try/catch and show error.message. useAuthSession() follows a
  *     // sign-in or sign-out by itself, a moment after the await: right after

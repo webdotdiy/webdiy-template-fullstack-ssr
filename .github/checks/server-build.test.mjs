@@ -1600,8 +1600,8 @@ describe('the usage notes', () => {
       'no need to read the SDK in node_modules',
       'useAuthSession()',
       'await getAuthClient()',
-      'auth.signUp.email({ email, password, name })',
-      'auth.signIn.email({ email, password })',
+      "auth.emailOtp.sendVerificationOtp({ email, type: 'sign-in' })",
+      'auth.signIn.emailOtp({ email, otp })',
       'auth.signOut()',
       'data.user.id',
       'throws: wrap the call in try/catch',
@@ -1821,11 +1821,11 @@ const NOTE_CODE = [
   {
     note: 'src/lib/neon-auth.ts',
     where: 'browser',
-    params: 'email: string, password: string, name: string',
+    params: 'email: string, otp: string',
     pieces: [
       'const auth = await getAuthClient();',
-      'await auth.signUp.email({ email, password, name });',
-      'await auth.signIn.email({ email, password });',
+      "await auth.emailOtp.sendVerificationOtp({ email, type: 'sign-in' });",
+      'await auth.signIn.emailOtp({ email, otp });',
       'await auth.signOut();',
     ],
   },
@@ -1983,10 +1983,8 @@ const NOT_TYPESCRIPT = {
   '.then(...)': 'a call shape, its arguments left out',
   'json()': "named as Remix 2's helper that doesn't exist here",
   'app.get(...)': 'a call shape, its arguments left out',
-  'auth.signIn.email(...)':
-    'a call shape, its arguments left out (the whole call is in src/lib/neon-auth.ts)',
-  'auth.signUp.email(...)':
-    'a call shape, its arguments left out (the whole call is in src/lib/neon-auth.ts)',
+  'auth.signIn.email(...)': 'a call shape, its arguments left out',
+  'auth.signUp.email(...)': 'a call shape, its arguments left out',
   ".route('/api/<name>', module)":
     'a call shape with a placeholder (the whole call is in src/server/index.ts)',
   'import type { AppType }': "src/lib/api.ts's own import, named in a comment",
