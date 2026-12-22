@@ -18,6 +18,8 @@
 // Worker, never by Neon Auth; the two social sign-in names that let a read through are the installed auth package's own.
 // A fixture page with an action is posted to on the preview box's own address, as WebDIY's preview proxy sends it,
 // and must run its action only for a post from the preview's page.
+// Every answer the Worker makes carries nosniff, a Referrer-Policy and a Permissions-Policy unless its route set
+// its own, a page's HTML names UTF-8, and /api/* lets a browser read it only from the app's own origin.
 // It also checks what the server does with errors (an /api/* route's error answers JSON, a page's error the
 // app's own error page, a server build that can't load is thrown on, an unknown path is not logged), the lint
 // rules against React Router 7 and Remix habits and against an auth call left without `await` (which
@@ -114,11 +116,16 @@ export default function CheckServerUse({ loaderData }: { loaderData: { said: str
     path: '/check-data',
     title: 'Check data: 3 rows',
     text: 'Row 3',
+    referrerPolicy: 'no-referrer',
     source: `import { getAuthToken } from '@/lib/neon-auth';
 import { createDataClient } from '@/lib/neon-data';
 
 export function loader() {
   return { rows: ['Row 1', 'Row 2', 'Row 3'] };
+}
+
+export function headers() {
+  return { 'Referrer-Policy': 'no-referrer' };
 }
 
 export const meta = ({ loaderData }: { loaderData: { rows: string[] } }) => [
@@ -226,7 +233,7 @@ export default function CheckThrows() {
 ];
 
 const HEALTH_ROUTE = ".get('/api/health', (c) => c.json({ ok: true }))";
-const THROWING_API_ROUTE = `${HEALTH_ROUTE}\n  .get('/api/check-throws', () => {\n    throw new Error('check api failure');\n  })`;
+const THROWING_API_ROUTE = `${HEALTH_ROUTE}\n  .get('/api/check-throws', () => {\n    throw new Error('check api failure');\n  })\n  .get('/api/check-own-referrer', (c) => c.json({ ok: true }, 200, { 'Referrer-Policy': 'same-origin' }))`;
 
 // The template's protected route example, mounted in the notes' copy where neon-auth.ts's notes say it is.
 const PROTECTED_ROUTE_FILE = 'src/server/routes/example-server-write.ts';
@@ -298,15 +305,76 @@ function assertPage(page, { status, type, body: html }) {
   }
 }
 
-/** The checks both servers answer: every page, an unknown path, an /api/* path and the health route. */
-async function checkServer(fetchPath) {
+/** The headers every answer carries: the framing policy, nosniff, and the route's own Referrer-Policy or the default. */
+function assertDefaultHeaders(what, headers, referrerPolicy = 'strict-origin-when-cross-origin') {
+  assert.equal(
+    headers.get('content-security-policy'),
+    "frame-ancestors 'self'",
+    `${what}: the framing policy`,
+  );
+  assert.equal(headers.get('x-content-type-options'), 'nosniff', `${what}: nosniff`);
+  assert.equal(headers.get('referrer-policy'), referrerPolicy, `${what}: Referrer-Policy`);
+  assert.equal(
+    headers.get('permissions-policy'),
+    'camera=(self), microphone=(self), geolocation=(self)',
+    `${what}: Permissions-Policy`,
+  );
+}
+
+/**
+ * The checks both servers answer: every page, an unknown path, an /api/* path, the health route, the headers on
+ * each, and who may read /api/* from a browser (`own`: the origin the server answers on).
+ */
+async function checkServer(fetchPath, own) {
   for (const page of PAGES) {
-    assertPage(page, await fetchPath(page.path));
+    const answer = await fetchPath(page.path);
+    assertPage(page, answer);
+    assertDefaultHeaders(page.path, answer.headers, page.referrerPolicy);
+    assert.equal(
+      answer.type,
+      'text/html; charset=utf-8',
+      `${page.path}: an HTML type with its charset`,
+    );
   }
 
   const home = await fetchPath('/');
   assert.equal(home.status, 200, `/ answered ${home.status}`);
   assert.doesNotMatch(home.body, /Invalid base URL/);
+  assertDefaultHeaders('/', home.headers);
+  assert.equal(home.type, 'text/html; charset=utf-8');
+
+  const ownReferrer = await fetchPath('/api/check-own-referrer');
+  assert.equal(ownReferrer.status, 200);
+  assertDefaultHeaders('/api/check-own-referrer', ownReferrer.headers, 'same-origin');
+
+  // A preflight from another site gets no Access-Control-Allow-Origin, so the browser refuses its request.
+  const preflight = (origin) =>
+    fetchPath('/api/auth/sign-in/email', {
+      method: 'OPTIONS',
+      headers: {
+        origin,
+        'access-control-request-method': 'POST',
+        'access-control-request-headers': 'content-type,authorization',
+      },
+    });
+  const foreign = await preflight('https://example.com');
+  assert.equal(foreign.headers.get('access-control-allow-origin'), null, 'another site: no ACAO');
+  const ownPreflight = await preflight(own);
+  assert.equal(ownPreflight.status, 204);
+  assert.equal(
+    ownPreflight.headers.get('access-control-allow-origin'),
+    own,
+    'the own origin: allowed',
+  );
+  assert.match(ownPreflight.headers.get('vary') ?? '', /Origin/);
+
+  const foreignGet = await fetchPath('/api/health', { headers: { origin: 'https://example.com' } });
+  assert.equal(foreignGet.status, 200);
+  assert.equal(
+    foreignGet.headers.get('access-control-allow-origin'),
+    null,
+    'another site: no ACAO on a GET',
+  );
 
   const missing = await fetchPath('/no-such-page');
   assert.equal(missing.status, 404, `an unknown path answered ${missing.status}`);
@@ -315,6 +383,7 @@ async function checkServer(fetchPath) {
   const health = await fetchPath('/api/health');
   assert.equal(health.status, 200);
   assert.deepEqual(JSON.parse(health.body), { ok: true });
+  assertDefaultHeaders('/api/health', health.headers);
 
   const apiMissing = await fetchPath('/api/no-such-route');
   assert.equal(apiMissing.status, 404);
@@ -525,10 +594,11 @@ describe('the built Worker', () => {
 
   test('served in Node, with cloudflare:workers stubbed', async () => {
     const { default: worker } = await import(pathToFileURL(serverEntry).href);
-    const fetchPath = async (p) => {
+    const fetchPath = async (p, init = {}) => {
       const res = await worker.fetch(
         new Request(`https://check.example${p}`, {
-          headers: { 'user-agent': BOT, accept: 'text/html' },
+          ...init,
+          headers: { 'user-agent': BOT, accept: 'text/html', ...init.headers },
         }),
         ASSETS_ENV,
         CTX,
@@ -537,11 +607,12 @@ describe('the built Worker', () => {
       return {
         status: res.status,
         type: res.headers.get('content-type') ?? '',
+        headers: res.headers,
         body: await res.text(),
       };
     };
 
-    const lines = await logged(() => checkServer(fetchPath));
+    const lines = await logged(() => checkServer(fetchPath, 'https://check.example'));
     assert.ok(
       !lines.some((l) => /Invalid base URL/.test(l)),
       `logged "Invalid base URL":\n${lines.join('\n')}`,
@@ -875,17 +946,19 @@ describe('the built Worker', () => {
       assert.ok(ready, `wrangler dev never answered:\n${output}`);
 
       try {
-        await checkServer(async (p) => {
+        await checkServer(async (p, init = {}) => {
           const res = await fetch(`${base}${p}`, {
-            headers: { 'user-agent': BOT, accept: 'text/html' },
+            ...init,
+            headers: { 'user-agent': BOT, accept: 'text/html', ...init.headers },
           });
 
           return {
             status: res.status,
             type: res.headers.get('content-type') ?? '',
+            headers: res.headers,
             body: await res.text(),
           };
-        });
+        }, base);
       } catch (error) {
         error.message += `\n--- wrangler dev's output ---\n${output.slice(-6000)}`;
         throw error;

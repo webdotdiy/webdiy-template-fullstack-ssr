@@ -47,10 +47,70 @@ const frameAncestorsSelf: MiddlewareHandler = async (c, next) => {
   }
 };
 
+/*
+ * Every answer the Worker makes, pages included, carries these headers unless
+ * the route set its own value (the route's wins), and an HTML answer that
+ * names no charset gets UTF-8. Permissions-Policy lets this app's own pages
+ * ask for the camera, the microphone and the location, and keeps every other
+ * site's frame from asking. A WebSocket upgrade passes on untouched.
+ */
+const DEFAULT_HEADERS: Record<string, string> = {
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'strict-origin-when-cross-origin',
+  'Permissions-Policy': 'camera=(self), microphone=(self), geolocation=(self)',
+};
+
+const defaultHeaders: MiddlewareHandler = async (c, next) => {
+  await next();
+
+  if (c.res.status === 101) {
+    return;
+  }
+
+  const missing = Object.entries(DEFAULT_HEADERS).filter(([name]) => !c.res.headers.has(name));
+  const type = c.res.headers.get('Content-Type');
+  const html =
+    type !== null && /^text\/html\s*(;|$)/i.test(type) && !/charset=/i.test(type)
+      ? `${type.trim().replace(/;\s*$/, '')}; charset=utf-8`
+      : null;
+
+  if (missing.length === 0 && html === null) {
+    return;
+  }
+
+  const write = (headers: Headers) => {
+    for (const [name, value] of missing) {
+      headers.set(name, value);
+    }
+
+    if (html !== null) {
+      headers.set('Content-Type', html);
+    }
+  };
+
+  try {
+    write(c.res.headers);
+  } catch {
+    c.res = new Response(c.res.body, c.res);
+    write(c.res.headers);
+  }
+};
+
+/*
+ * /api/* answers another site's script with no Access-Control-Allow-Origin
+ * header, so a browser lets only this app's own pages read it. To open a
+ * route to other sites on purpose (a public API), name their origins in this
+ * function.
+ */
+const ownOriginOnly = cors({
+  origin: (origin, c) => (origin === ownOrigin(c.req.raw) ? origin : null),
+});
+
 const app = new Hono<{ Bindings: Bindings }>()
   .use('*', frameAncestorsSelf)
+  .use('*', defaultHeaders)
   .use('*', sameOriginWrites)
-  .use('/api/*', cors())
+  .use('/api/*', ownOriginOnly)
   .get('/api/health', (c) => c.json({ ok: true }))
   .all('/api/auth/*', (c) => handleNeonAuth(c.req.raw, c.env));
 
