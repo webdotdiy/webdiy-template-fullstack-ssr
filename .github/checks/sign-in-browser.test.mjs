@@ -18,6 +18,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -57,6 +58,8 @@ function neonAuth() {
     signUp: 'closed',
     /** Every read of the setting is refused, as Neon Auth does when it is asked too often. */
     signUpUnread: false,
+    /** While set, every read of the setting waits for it. */
+    signUpHeld: null,
     accounts: new Map(),
     codes: new Map(),
     sessions: new Map(),
@@ -200,6 +203,11 @@ function neonAuth() {
       ? refuse(403, 'INVALID_ORIGIN', 'Invalid origin')
       : auth.instead.get(name);
     auth.instead.delete(name);
+
+    if (name === 'sign-up/email') {
+      await auth.signUpHeld;
+    }
+
     const answer = instead ?? answers[name]?.(body, token) ?? refuse(404, 'NOT_FOUND', 'Not found');
     const cookies =
       answer.cookie === undefined || answer.cookie === null
@@ -217,6 +225,7 @@ function neonAuth() {
       Object.assign(auth, {
         signUp: 'closed',
         signUpUnread: false,
+        signUpHeld: null,
         asked: [],
         keepsCookie: true,
         code: '482913',
@@ -432,6 +441,78 @@ describe('the sign-in page in a browser', { skip }, () => {
     await app?.stop();
     neon.server.closeAllConnections?.();
     neon.server.close();
+  });
+
+  // On workerd itself, where a request can't outlive its visitor and one request waits on another's work.
+  test('pages that ask for the setting at the same moment share one read, and one that leaves holds up nobody', async () => {
+    neon.reset();
+    const ask = () => {
+      const asked = {};
+      asked.answer = new Promise((resolve, reject) => {
+        asked.request = https.get(
+          `${app.base}/api/auth/sign-up-setting`,
+          { rejectUnauthorized: false, agent: false },
+          async (res) => {
+            let text = '';
+
+            for await (const chunk of res) {
+              text += chunk;
+            }
+
+            resolve({ status: res.statusCode, text });
+          },
+        );
+        asked.request.on('error', reject);
+      });
+
+      return asked;
+    };
+    const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const reads = () => neon.count('sign-up/email');
+    const reached = async (n) => {
+      for (let i = 0; i < 100 && reads() < n; i += 1) {
+        await pause(20);
+      }
+
+      assert.equal(reads(), n);
+    };
+    const hold = () => {
+      let release;
+      neon.signUpHeld = new Promise((resolve) => (release = resolve));
+
+      return release;
+    };
+    const closed = { status: 200, text: '{"signUp":"closed"}' };
+    assert.deepEqual(await ask().answer, closed, 'the first request, which starts the Worker');
+
+    const before = reads();
+    let release = hold();
+    const together = Array.from({ length: 12 }, ask);
+    await reached(before + 1);
+    await pause(500);
+    release();
+    assert.deepEqual(await Promise.all(together.map((a) => a.answer)), Array(12).fill(closed));
+    assert.equal(reads(), before + 1, 'one read for all twelve');
+
+    release = hold();
+    const leaves = ask();
+    await reached(before + 2);
+    const stays = [ask(), ask()];
+    await pause(200);
+    leaves.answer.catch(() => {});
+    leaves.request.destroy();
+    const from = Date.now();
+
+    for (const { answer } of stays) {
+      const { status, text } = await answer;
+      assert.equal(status, 200, text);
+      assert.match(text, /^\{"signUp":"(closed|unknown)"\}$/);
+    }
+
+    assert.ok(Date.now() - from < 3_000, 'held no longer than a read may take');
+    release();
+    await pause(1_600);
+    assert.deepEqual(await ask().answer, closed, 'and the next one is read as ever');
   });
 
   for (const name of BROWSERS) {
@@ -907,6 +988,31 @@ describe('the sign-in page in a browser', { skip }, () => {
       );
 
       as(
+        'after a right code, a first read of the session that is never answered is given up, and a new one signs the person in',
+        known,
+        async (page) => {
+          await page.clock.install();
+          await toCode(page);
+          let reads = 0;
+          await page.route('**/api/auth/get-session*', (route) => {
+            reads += 1;
+
+            return reads === 1 ? undefined : route.continue();
+          });
+          await code(page).fill(neon.code);
+          await says(page, 'One moment…');
+          await page.waitForTimeout(500);
+          assert.equal(reads, 1);
+          await page.clock.runFor(21_000);
+          await says(page, 'We couldn’t finish signing you in yet.');
+          assert.equal(await email(page).count(), 0, 'the form is not back');
+          await page.clock.runFor(4_000);
+          await says(page, `${EMAIL} (Sam)`);
+          assert.ok(reads > 1, 'it was sent again, with no reload');
+        },
+      );
+
+      as(
         'sign-up closed after the page was opened: a stranger is not told a code was sent',
         open,
         async (page) => {
@@ -921,6 +1027,44 @@ describe('the sign-in page in a browser', { skip }, () => {
           assert.equal(neon.codes.size, 0);
           await page.getByRole('button', { name: 'Use a different email' }).click();
           await says(page, 'Only people who have been added can sign in.');
+        },
+      );
+
+      as(
+        'a send and a check that are never answered can each be tried again, and the new one is sent',
+        known,
+        async (page) => {
+          await page.clock.install();
+          await page.goto('/sign-in');
+          const tries = { send: 0, check: 0 };
+          const firstUnanswered = (what, url) =>
+            page.route(url, (route) => {
+              tries[what] += 1;
+
+              return tries[what] === 1 ? undefined : route.continue();
+            });
+          await firstUnanswered('send', '**/api/auth/email-otp/send-verification-otp');
+          await firstUnanswered('check', '**/api/auth/sign-in/email-otp');
+
+          await email(page).fill(EMAIL);
+          await send(page).click();
+          await page.getByRole('button', { name: 'Sending…' }).waitFor();
+          await page.waitForTimeout(500);
+          await page.clock.runFor(21_000);
+          await says(page, 'We couldn’t connect.');
+          await send(page).click();
+          await code(page).waitFor();
+          assert.equal(tries.send, 2);
+
+          await code(page).fill(neon.code);
+          await page.getByRole('button', { name: 'Checking…' }).waitFor();
+          await page.waitForTimeout(500);
+          await page.clock.runFor(21_000);
+          await says(page, 'We couldn’t connect.');
+          await page.getByRole('button', { name: 'Sign in' }).click();
+          await page.clock.runFor(1_000);
+          await says(page, `${EMAIL} (Sam)`);
+          assert.equal(tries.check, 2);
         },
       );
 

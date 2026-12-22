@@ -91,6 +91,11 @@ const session = (name, accountAge = 30 * 24 * 60 * MINUTE) => {
   };
 };
 
+/** A read of the session that is never answered: the auth client gives it up when it is told to. */
+const NEVER = Symbol('never answered');
+const givenUp = (ms) =>
+  new Promise((_, reject) => setTimeout(() => reject(new Error('given up')), ms));
+
 /** A browser: one storage for every tab, a clock, and what Neon Auth and the app's server answer next. */
 function browser({ asksName = false, signUp = 'closed' } = {}) {
   const everyTab = storage();
@@ -100,8 +105,10 @@ function browser({ asksName = false, signUp = 'closed' } = {}) {
   /** What each read of the session gives, the last one from then on: a session, null, or an error thrown. */
   const reads = [session('Sam')];
   const setting = { signUp, asked: 0 };
-  const call = (name) => async (body) => {
+  const call = (name) => async (body, options) => {
     asked.push([name, body]);
+    // The auth client's own header: without it, an equal call still under way answers this one too.
+    assert.equal(options?.headers['X-Force-Fetch'], 'true', `${name} is a request of its own`);
     const answer = answers.shift();
 
     if (answer instanceof Error) {
@@ -127,8 +134,9 @@ function browser({ asksName = false, signUp = 'closed' } = {}) {
     open(thisTab = storage()) {
       const page = logic.createSignIn({
         calls: async () => calls,
-        async session() {
-          const answer = await (reads.length > 1 ? reads.shift() : reads[0]);
+        async session(giveUpMs) {
+          const next = reads.length > 1 ? reads.shift() : reads[0];
+          const answer = await (next === NEVER ? givenUp(giveUpMs) : next);
 
           if (answer instanceof Error) {
             throw answer;
@@ -696,6 +704,22 @@ describe('after the code', () => {
     assert.equal(late.get().step, 'signed-in');
   });
 
+  test('a read that is never answered is given up after 20 seconds and read again', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const page = await taken(browser(), NEVER, session('Sam'));
+    const reading = page.finish();
+    await settled();
+    t.mock.timers.tick(19_999);
+    await settled();
+    assert.equal(page.get().problem, null);
+    t.mock.timers.tick(1);
+    assert.ok((await reading) > 0, 'read again after a wait');
+    assert.equal(page.get().problem, 'slow');
+    assert.equal(page.get().step, 'finishing');
+    assert.equal(await page.finish(), null);
+    assert.equal(page.get().step, 'signed-in');
+  });
+
   test('goes on only to a page of this app', () => {
     const { pageAfter, signInPath } = logic;
     const next = (path) => new URLSearchParams(signInPath(path).split('?')[1]).get('next');
@@ -910,6 +934,77 @@ describe('whether sign-up is open, read from Neon Auth', () => {
     ahead = 10_000;
     assert.equal(await readSignUp(REQUEST, 'now'), 'unknown');
     assert.equal(await readSignUp(REQUEST), 'closed');
+  });
+
+  test('everyone who asks at the same moment shares one read', async () => {
+    const { readSignUp } = await fresh();
+    const held = [];
+    globalThis.fetch = (url) =>
+      new Promise((resolve) => {
+        sent.push(String(url));
+        held.push((code) => resolve(Response.json({ code }, { status: 400 })));
+      });
+    const page = new Request('https://app.example/sign-in?next=/bookings');
+    const asks = Array.from({ length: 20 }, (_, i) =>
+      i % 2 ? readSignUp(page) : readSignUp(REQUEST, 'now'),
+    );
+    await settled();
+    assert.equal(sent.length, 1);
+    held[0]('PASSWORD_TOO_SHORT');
+    assert.deepEqual(await Promise.all(asks), Array(20).fill('open'));
+
+    // It is shared while it is under way, not after: the next one asks anew.
+    ahead = 5_000;
+    const next = readSignUp(REQUEST, 'now');
+    await settled();
+    assert.equal(sent.length, 2);
+    held[1]('EMAIL_PASSWORD_SIGN_UP_DISABLED');
+    assert.equal(await next, 'closed');
+  });
+
+  test('a read that fails fails for everyone who shared it, and the next one asks anew', async () => {
+    const { readSignUp } = await fresh();
+    answers(429, {});
+    const asks = [readSignUp(REQUEST, 'now'), readSignUp(REQUEST), readSignUp(REQUEST, 'now')];
+    assert.deepEqual(await Promise.all(asks), ['unknown', 'unknown', 'unknown']);
+    assert.equal(sent.length, 1);
+    answers(400, { code: 'PASSWORD_TOO_SHORT' });
+    assert.equal(await readSignUp(REQUEST, 'now'), 'open');
+  });
+
+  test('an address Neon Auth doesn’t trust never answers for one it does', async () => {
+    const { readSignUp } = await fresh();
+    globalThis.fetch = async (_, init) => {
+      const trusted = new Headers(init.headers).get('origin') === 'https://app.example';
+
+      return Response.json({ code: trusted ? 'PASSWORD_TOO_SHORT' : 'INVALID_ORIGIN' });
+    };
+    const other = new Request('https://old-address.example/sign-in');
+    assert.deepEqual(await Promise.all([readSignUp(other, 'now'), readSignUp(REQUEST, 'now')]), [
+      'unknown',
+      'open',
+    ]);
+  });
+
+  test('a shared read whose own visitor left holds nobody else for longer than a read may take', async (t) => {
+    const { readSignUp } = await fresh();
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    // Cloudflare ends a request's work with the request: its promises then never settle.
+    globalThis.fetch = () => new Promise(() => {});
+    void readSignUp(REQUEST);
+    await settled();
+    const joined = readSignUp(REQUEST, 'now');
+    await settled();
+    t.mock.timers.tick(1_500);
+    assert.equal(await joined, 'unknown');
+
+    answers(400, { code: 'PASSWORD_TOO_SHORT' });
+    ahead = 1_600;
+    assert.equal(
+      await readSignUp(REQUEST, 'now'),
+      'open',
+      'the one left behind is not joined again',
+    );
   });
 
   test('Neon that never answers holds the page for a second and a half at most', async () => {

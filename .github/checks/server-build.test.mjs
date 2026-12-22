@@ -950,6 +950,53 @@ describe('the built Worker', () => {
     }
   });
 
+  test('GET /api/auth/sign-up-setting says what is so now, while a page load may still use the last half minute’s answer', async () => {
+    const { default: worker } = await import(pathToFileURL(serverEntry).href);
+    const env = {
+      ...ASSETS_ENV,
+      NEON_AUTH_COOKIE_SECRET: 'check-secret-check-secret-check-secret',
+    };
+    const original = globalThis.fetch;
+    const realNow = Date.now;
+    // Past every answer another test left behind.
+    let ahead = 24 * 60 * 60_000;
+    let code;
+    const get = (p) =>
+      worker.fetch(
+        new Request(`https://check.example${p}`, { headers: { accept: 'text/html' } }),
+        env,
+        CTX,
+      );
+    const page = async () => (await get('/sign-in')).text();
+    const setting = async () => {
+      const res = await get('/api/auth/sign-up-setting');
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get('cache-control'), 'no-store');
+
+      return (await res.json()).signUp;
+    };
+    globalThis.fetch = async () => Response.json({ code }, { status: 400 });
+    Date.now = () => realNow() + ahead;
+
+    try {
+      code = 'PASSWORD_TOO_SHORT';
+      assert.match(await page(), /Sign in or sign up/);
+
+      code = 'EMAIL_PASSWORD_SIGN_UP_DISABLED';
+      ahead += 5_000;
+      assert.match(await page(), /Sign in or sign up/, 'a page load uses the answer it has');
+      assert.equal(await setting(), 'closed', 'a code being sent never does');
+      assert.match(await page(), /Only people who have been added can sign in/);
+
+      code = 'SOMETHING_ELSE';
+      ahead += 5_000;
+      assert.equal(await setting(), 'unknown', 'nor does an older answer stand in');
+    } finally {
+      globalThis.fetch = original;
+      Date.now = realNow;
+    }
+  });
+
   test('served by wrangler dev', async () => {
     const port = await freePort();
     const inspectorPort = await freePort();

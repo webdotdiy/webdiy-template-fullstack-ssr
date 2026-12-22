@@ -39,6 +39,7 @@ import type { SignUp } from '@/server/neon-auth/sign-up';
  *     refusal Neon Auth gave;
  *   - "you're in" is said only once this browser's session has been read, and a
  *     slow or lost connection is never taken for a browser that keeps no cookie;
+ *   - a request that is never answered is given up, and the next try sends a new one;
  *   - a signed-in person is sent on without seeing the form;
  *   - labels, focus, spoken messages and the phone's keyboards.
  */
@@ -147,22 +148,37 @@ export interface SignedInSession {
   session: { createdAt?: Date | string };
 }
 
+/**
+ * Goes with each call. The auth client otherwise gives a call the answer of an equal one
+ * still under way, so trying again after one that is never answered would send nothing.
+ * It takes this header off before it sends the request.
+ */
+const OWN_REQUEST = { headers: { 'X-Force-Fetch': 'true' } };
+
+type CallOptions = typeof OWN_REQUEST;
+
 /** The auth client's calls this page makes. */
 export interface SignInCalls {
   emailOtp: {
-    sendVerificationOtp(body: { email: string; type: 'sign-in' }): Promise<{ error?: unknown }>;
+    sendVerificationOtp(
+      body: { email: string; type: 'sign-in' },
+      options: CallOptions,
+    ): Promise<Answer>;
   };
   signIn: {
-    emailOtp(body: { email: string; otp: string }): Promise<Answer>;
-    email(body: { email: string; password: string }): Promise<Answer>;
+    emailOtp(body: { email: string; otp: string }, options: CallOptions): Promise<Answer>;
+    email(body: { email: string; password: string }, options: CallOptions): Promise<Answer>;
   };
-  updateUser(body: { name: string }): Promise<{ error?: unknown }>;
+  updateUser(body: { name: string }, options: CallOptions): Promise<Answer>;
 }
 
 export interface SignInParts {
   calls(): Promise<SignInCalls>;
-  /** Reads this browser's session now: null when it holds none. Rejects when it can't be read. */
-  session(): Promise<SignedInSession | null>;
+  /**
+   * Reads this browser's session now: null when it holds none. Rejects when it can't be read,
+   * or isn't answered within `giveUpMs`; the next read is then a new request.
+   */
+  session(giveUpMs: number): Promise<SignedInSession | null>;
   /** Asks the server whether sign-up is open now. */
   signUp(): Promise<SignUp>;
   /** Kept for every tab, and for this tab only; null where the browser refuses storage. */
@@ -387,7 +403,7 @@ export function createSignIn(parts: SignInParts) {
     try {
       const [sentWhile] = await Promise.all([
         askSignUp(),
-        ask((auth) => auth.emailOtp.sendVerificationOtp({ email, type: 'sign-in' })),
+        ask((auth) => auth.emailOtp.sendVerificationOtp({ email, type: 'sign-in' }, OWN_REQUEST)),
       ]);
       const sentAt = parts.now();
       set({
@@ -447,7 +463,7 @@ export function createSignIn(parts: SignInParts) {
     }, ANSWER_MS);
 
     try {
-      const session = await parts.session();
+      const session = await parts.session(ANSWER_MS);
 
       if (state.step !== 'finishing') {
         return null;
@@ -500,7 +516,7 @@ export function createSignIn(parts: SignInParts) {
     set({ code, busy: true, problem: null, sentAgain: false });
 
     try {
-      await ask((auth) => auth.signIn.emailOtp({ email: state.email, otp: code }));
+      await ask((auth) => auth.signIn.emailOtp({ email: state.email, otp: code }, OWN_REQUEST));
       accepted();
     } catch (error) {
       const why = refusalOf(error);
@@ -529,7 +545,7 @@ export function createSignIn(parts: SignInParts) {
     set({ email, password, busy: true, problem: null });
 
     try {
-      await ask((auth) => auth.signIn.email({ email, password }));
+      await ask((auth) => auth.signIn.email({ email, password }, OWN_REQUEST));
       accepted();
     } catch (error) {
       const why = refusalOf(error);
@@ -556,7 +572,7 @@ export function createSignIn(parts: SignInParts) {
     set({ name, busy: true, problem: null });
 
     try {
-      await ask((auth) => auth.updateUser({ name }));
+      await ask((auth) => auth.updateUser({ name }, OWN_REQUEST));
       accepted();
     } catch (error) {
       set({ busy: false, problem: problemFor(refusalOf(error)) });
@@ -713,8 +729,8 @@ async function askServer(): Promise<SignUp> {
 }
 
 /** This browser's session, read now. */
-async function readBrowserSession(): Promise<SignedInSession | null> {
-  const { data, error } = await refreshAuthSession();
+async function readBrowserSession(giveUpMs: number): Promise<SignedInSession | null> {
+  const { data, error } = await refreshAuthSession(giveUpMs);
 
   if (error) {
     throw error;

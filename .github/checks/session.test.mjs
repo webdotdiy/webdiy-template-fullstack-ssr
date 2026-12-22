@@ -11,6 +11,8 @@
 // guarded page waits for the new session. The check runs the module's own session reader on the real Better Auth client, in this Node process,
 // with a browser's window, document and fetch stood in.
 //
+// The last test is a session read that is never answered: refreshAuthSession() gives it up, and the next read is sent.
+//
 // The first test also pins Better Auth's own behaviour: once the installed better-auth no longer marks such a read
 // pending (better-auth PR #12778), it fails, and src/lib/neon-auth.ts's settledSession can go.
 import { after, before, describe, test } from 'node:test';
@@ -63,11 +65,19 @@ function standInBrowser() {
   globalThis.location = window.location;
   Object.defineProperty(globalThis.navigator, 'onLine', { configurable: true, get: () => true });
   globalThis.fetch = async (input, init) => {
+    init?.signal?.throwIfAborted();
     const request = new Request(input, init);
     const route = new URL(request.url).pathname;
     sent.push(`${request.method} ${route}`);
 
-    return new Promise((resolve) => waiting.push({ route, resolve }));
+    return new Promise((resolve, reject) => {
+      const one = { route, resolve };
+      waiting.push(one);
+      init?.signal?.addEventListener('abort', () => {
+        waiting.splice(waiting.indexOf(one), 1);
+        reject(init.signal.reason);
+      });
+    });
   };
 
   return {
@@ -151,6 +161,12 @@ describe('the session while the browser reads it again', () => {
 
   after(() => {
     stop?.();
+
+    // A read still waiting would keep this process running.
+    for (const { resolve } of waiting.splice(0)) {
+      resolve(Response.json(null));
+    }
+
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
@@ -365,4 +381,47 @@ describe('the session while the browser reads it again', () => {
     await until('the new session', () => auth.checkReadSession().data !== null);
     assert.equal(auth.checkReadSession().data.user.id, USER.id);
   });
+
+  test(
+    'a read that is never answered is given up, and the next one is a request of its own',
+    { timeout: 10_000 },
+    async () => {
+      const client = await auth.getAuthClient();
+      const reads = () => sent.filter((s) => s === 'GET /api/auth/get-session').length;
+      const signingOut = client.signOut();
+      await answer('/api/auth/sign-out', { success: true });
+      await signingOut;
+      await answer('/api/auth/get-session', null);
+      await until(
+        'signed out',
+        () => auth.checkReadSession().data === null && !auth.checkReadSession().isPending,
+      );
+
+      const before = reads();
+      const signingIn = client.signIn.emailOtp({ email: USER.email, otp: '123456' });
+      await answer('/api/auth/sign-in/email-otp', { token: SESSION.token, user: USER });
+      await signingIn;
+      await until('the read after the sign-in', () => reads() === before + 1);
+
+      // The client joins the page's own read to that one, so both wait for an answer that never comes.
+      const lost = await auth.refreshAuthSession(150);
+      assert.equal(reads(), before + 1, 'one request, never answered');
+      assert.equal(lost.data, null);
+      assert.ok(lost.error, 'said as not read, never as signed out');
+
+      const next = auth.refreshAuthSession(5_000);
+      await until('a request of its own', () => reads() === before + 2);
+      await answer('/api/auth/get-session', { session: SESSION, user: USER });
+      assert.equal((await next).data.user.id, USER.id);
+      assert.equal(auth.checkReadSession().data.user.id, USER.id, 'every page sees it');
+
+      // Signed in, a read that is never answered takes nobody's session away.
+      ahead += 120_000; // Past the minute the client answers from what it last read.
+      void auth.refreshAuthSession(20);
+      await until('the read while signed in', () => reads() === before + 3);
+      await sleep(100);
+      assert.equal(auth.checkReadSession().data.user.id, USER.id);
+      await answer('/api/auth/get-session', { session: SESSION, user: USER });
+    },
+  );
 });

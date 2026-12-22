@@ -15,7 +15,8 @@ import { ownOrigin } from '../same-origin';
 // Neon Auth has no address that names the setting. It is read from how Neon refuses a
 // sign-up that can never succeed: a one-letter password, which Neon refuses as too short
 // only where sign-up is open, and an address under .invalid, which nobody can own. So the
-// read makes no account and sends no email.
+// read makes no account and sends no email. Neon refuses more than a few of them in ten
+// seconds, so everyone who asks at the same moment shares one.
 
 export type SignUp = 'open' | 'closed' | 'unknown';
 
@@ -35,6 +36,8 @@ const STAND_IN_MS = 10 * 60_000;
 const WAIT_MS = 1_500;
 
 let last: { value: SignUp; at: number } | undefined;
+/** The read under way, and the origins it asks from. */
+let reading: { from: string; at: number; answer: Promise<SignUp | null> } | undefined;
 
 /**
  * The origins to ask from, in turn: Neon Auth answers only one it trusts. A published
@@ -63,6 +66,58 @@ async function ask(baseUrl: string, origin: string, signal: AbortSignal): Promis
   return typeof code === 'string' ? code : null;
 }
 
+/** Asks Neon Auth once; null when it is too slow, can't be reached or doesn't say. */
+async function readNow(baseUrl: string, origins: string[]): Promise<SignUp | null> {
+  try {
+    const signal = AbortSignal.timeout(WAIT_MS);
+
+    for (const origin of origins) {
+      const code = await ask(baseUrl, origin, signal);
+
+      if (code !== null && Object.hasOwn(ANSWERS, code)) {
+        last = { value: ANSWERS[code], at: Date.now() };
+
+        return last.value;
+      }
+
+      if (code !== 'INVALID_ORIGIN') {
+        break;
+      }
+    }
+  } catch {
+    // Too slow, or not reachable.
+  }
+
+  return null;
+}
+
+/**
+ * The answer of the read under way, or of a new one. A read belongs to the request that began
+ * it: if that visitor leaves, Cloudflare ends it and it never settles. So nobody waits on
+ * another's read for longer than one may take, and one older than that is not joined.
+ */
+async function readTogether(baseUrl: string, origins: string[]): Promise<SignUp | null> {
+  const from = origins.join(' ');
+
+  if (reading?.from === from && Date.now() - reading.at < WAIT_MS) {
+    const late = new Promise<null>((resolve) => {
+      setTimeout(() => resolve(null), WAIT_MS);
+    });
+
+    return Promise.race([reading.answer, late]).catch(() => null);
+  }
+
+  const mine = { from, at: Date.now(), answer: readNow(baseUrl, origins) };
+  reading = mine;
+  const value = await mine.answer;
+
+  if (reading === mine) {
+    reading = undefined;
+  }
+
+  return value;
+}
+
 export async function readSignUp(
   request: Request,
   asOf: 'lately' | 'now' = 'lately',
@@ -77,29 +132,12 @@ export async function readSignUp(
     return last.value;
   }
 
-  try {
-    const signal = AbortSignal.timeout(WAIT_MS);
+  const value = await readTogether(baseUrl, originsToTry(request));
 
-    for (const origin of originsToTry(request)) {
-      const code = await ask(baseUrl, origin, signal);
-
-      if (code !== null && Object.hasOwn(ANSWERS, code)) {
-        last = { value: ANSWERS[code], at: Date.now() };
-
-        return last.value;
-      }
-
-      if (code !== 'INVALID_ORIGIN') {
-        break;
-      }
-    }
-  } catch {
-    // Too slow, or not reachable: the last answer stands in, or the page's words hold either way.
+  if (value !== null) {
+    return value;
   }
 
-  if (asOf === 'now') {
-    return 'unknown';
-  }
-
-  return last && Date.now() - last.at < STAND_IN_MS ? last.value : 'unknown';
+  // Not read: the last answer stands in for a page load, or the page's words hold either way.
+  return asOf === 'lately' && last && Date.now() - last.at < STAND_IN_MS ? last.value : 'unknown';
 }

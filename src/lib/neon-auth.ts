@@ -79,6 +79,19 @@ function isBrowser(): boolean {
   return typeof window !== 'undefined' && typeof document !== 'undefined';
 }
 
+/*
+ * What ends the session reads under way. The auth client gives everyone who
+ * reads the session one request's answer, so while a request is never answered
+ * every later read waits on it too, and nothing more is sent. Ending it is what
+ * lets the next read send its own.
+ */
+let sessionReads = new AbortController();
+
+function endSessionReads(): void {
+  sessionReads.abort();
+  sessionReads = new AbortController();
+}
+
 async function makeAuthClient() {
   // The adapter's own entry: the package's main React entry also holds Neon's whole sign-in UI library.
   const [{ createAuthClient }, { BetterAuthReactAdapter }] = await Promise.all([
@@ -88,7 +101,15 @@ async function makeAuthClient() {
 
   // The client needs an absolute address: this page's origin, then the proxy's path.
   const made = createAuthClient(new URL('/api/auth', window.location.origin).toString(), {
-    adapter: BetterAuthReactAdapter(),
+    adapter: BetterAuthReactAdapter({
+      fetchOptions: {
+        onRequest(request) {
+          if (new URL(request.url, window.location.origin).pathname.endsWith('/get-session')) {
+            request.signal = sessionReads.signal;
+          }
+        },
+      },
+    }),
   });
 
   watchReturns(made);
@@ -279,24 +300,36 @@ export function useAuthSession(): AuthSession {
 
 /**
  * Reads the session from the server now and resolves to the answer, which every
- * useAuthSession() then shows too; `error` is set when it couldn't be read. The
+ * useAuthSession() then shows too; `error` is set when it couldn't be read, or
+ * wasn't answered within `giveUpMs`, and the next read is then a new request. The
  * finished sign-in page uses it after a sign-in. Browser only.
  */
-export async function refreshAuthSession(): Promise<AuthSession> {
+export async function refreshAuthSession(giveUpMs: number): Promise<AuthSession> {
   const store = sessionStore(await getAuthClient());
-  await store.get().refetch();
+  // A session already read is kept: ending a read would show the person signed out.
+  const givingUp = setInterval(() => {
+    if (!store.get().data) {
+      endSessionReads();
+    }
+  }, giveUpMs);
 
-  // Another read started meanwhile: its answer is the one to give.
-  while (store.get().isPending) {
-    await new Promise<void>((resolve) => {
-      const stop = store.listen(() => {
-        stop();
-        resolve();
+  try {
+    await store.get().refetch();
+
+    // Another read started meanwhile: its answer is the one to give.
+    while (store.get().isPending) {
+      await new Promise<void>((resolve) => {
+        const stop = store.listen(() => {
+          stop();
+          resolve();
+        });
       });
-    });
-  }
+    }
 
-  return store.get();
+    return store.get();
+  } finally {
+    clearInterval(givingUp);
+  }
 }
 
 /**
