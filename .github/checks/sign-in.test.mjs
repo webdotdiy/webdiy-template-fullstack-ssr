@@ -1,0 +1,756 @@
+// The sign-in page's rules: src/features/sign-in/sign-in-logic.ts and src/server/neon-auth/sign-up.ts.
+//
+//   node --test '.github/checks/*.test.mjs'
+//
+// `.github/` is the template repository's own: WebDIY leaves it out of every project made from the template.
+//
+// Each test drives the file's own steps (createSignIn) with a clock, a storage and an auth client stood in, so a rule
+// broken there fails here: what is kept across a reload and a new tab, how long a code works, how many tries it has,
+// when another may be asked for, and that nothing the page says tells whether an address has an account. The refusals
+// are Neon Auth's, as the installed auth client throws them. sign-in-browser.test.mjs runs the page itself.
+import { after, before, beforeEach, describe, test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const ROOT = path.resolve(import.meta.dirname, '..', '..');
+const LOGIC = 'src/features/sign-in/sign-in-logic.ts';
+const LOOK = 'src/features/sign-in/sign-in-look.tsx';
+const MINUTE = 60_000;
+
+let dir;
+let ts;
+let logic;
+
+/** A template file, compiled into the check's folder with its `@/` imports stood in. */
+async function load(rel, name, imports = {}) {
+  const out = ts.transpileModule(fs.readFileSync(path.join(ROOT, rel), 'utf8'), {
+    fileName: rel,
+    compilerOptions: {
+      module: ts.ModuleKind.ESNext,
+      target: ts.ScriptTarget.ES2022,
+      jsx: ts.JsxEmit.ReactJSX,
+    },
+  });
+  let code = out.outputText.replaceAll('import.meta.env', 'globalThis.__signInCheckEnv');
+
+  for (const [from, to] of Object.entries(imports)) {
+    code = code.replaceAll(`'${from}'`, `'${to}'`);
+  }
+
+  const file = path.join(dir, name);
+  fs.writeFileSync(file, code);
+
+  return import(pathToFileURL(file).href);
+}
+
+before(async () => {
+  ({ default: ts } = await import(
+    pathToFileURL(path.join(ROOT, 'node_modules/typescript/lib/typescript.js')).href
+  ));
+  dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sign-in-check-')));
+  fs.symlinkSync(path.join(ROOT, 'node_modules'), path.join(dir, 'node_modules'), 'dir');
+  fs.writeFileSync(
+    path.join(dir, 'neon-auth.mjs'),
+    'export const getAuthClient = async () => null;\nexport const useAuthSession = () => ({ data: null });\n',
+  );
+  logic = await load(LOGIC, 'sign-in-logic.mjs', { '@/lib/neon-auth': './neon-auth.mjs' });
+});
+
+after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+/** Neon Auth's refusals, in the auth client's shape (its error map keeps the message where it knows no code). */
+const refused = (status, message, code = 'validation_failed') =>
+  Object.assign(new Error(message), { status, code });
+const WRONG = () => refused(400, 'Invalid OTP');
+const EXPIRED = () => refused(400, 'OTP expired');
+const USED_UP = () => refused(403, 'Too many attempts', 'feature_not_supported');
+const LIMITED = () =>
+  refused(429, 'Too many requests. Please try again later.', 'over_request_rate_limit');
+
+function storage() {
+  const kept = new Map();
+
+  return {
+    getItem: (key) => kept.get(key) ?? null,
+    setItem: (key, value) => void kept.set(key, String(value)),
+    removeItem: (key) => void kept.delete(key),
+    kept,
+  };
+}
+
+/** A browser: one storage for every tab, a clock, and what Neon Auth answers next. */
+function browser({ asksName = false } = {}) {
+  const everyTab = storage();
+  const at = { now: Date.parse('2026-01-01T10:00:00Z') };
+  const asked = [];
+  const answers = [];
+  const call = (name) => async (body) => {
+    asked.push([name, body]);
+    const answer = answers.shift();
+
+    if (answer instanceof Error) {
+      throw answer;
+    }
+
+    return (await answer) ?? { data: { user: { name: 'Sam' } }, error: null };
+  };
+  const calls = {
+    emailOtp: { sendVerificationOtp: call('send') },
+    signIn: { emailOtp: call('code'), email: call('password') },
+    updateUser: call('name'),
+  };
+
+  return {
+    everyTab,
+    at,
+    asked,
+    answers,
+    /** Opens the page in a tab: a tab's own storage outlasts a reload. */
+    open(thisTab = storage()) {
+      const page = logic.createSignIn({
+        calls: async () => calls,
+        everyTab,
+        thisTab,
+        now: () => at.now,
+      });
+      page.askName(asksName);
+
+      return page;
+    },
+  };
+}
+
+const EMAIL = 'sam@example.com';
+const settled = () => new Promise((resolve) => setImmediate(resolve));
+
+/** The page on its code step. */
+async function onCodeStep(b, tab) {
+  const page = b.open(tab);
+  await page.submit({ email: EMAIL });
+  assert.equal(page.get().step, 'code');
+
+  return page;
+}
+
+describe('the email step', () => {
+  test('sends a code for the email typed, and only then asks for the code', async () => {
+    const b = browser();
+    const page = b.open();
+    assert.equal(page.get().step, 'email');
+    const sending = page.submit({ email: `  ${EMAIL} ` });
+    assert.equal(page.get().busy, true);
+    assert.equal(page.get().step, 'email', 'still on the email until the send is answered');
+    await page.submit({ email: EMAIL });
+    await sending;
+    assert.deepEqual(b.asked, [['send', { email: EMAIL, type: 'sign-in' }]], 'one send');
+    assert.equal(page.get().step, 'code');
+    assert.equal(page.get().busy, false);
+  });
+
+  test('what is no address is refused here, without a send', async () => {
+    const b = browser();
+    const page = b.open();
+
+    for (const email of ['', 'sam', 'sam@', 'sam@example', 'sam and co@example.com']) {
+      await page.submit({ email });
+      assert.equal(page.get().problem, 'email-invalid', email);
+    }
+
+    assert.deepEqual(b.asked, []);
+  });
+
+  test('a send that fails stays on the email and says why', async () => {
+    const cases = [
+      [LIMITED(), 'too-many'],
+      [new TypeError('Failed to fetch'), 'offline'],
+      [refused(500, 'Internal'), 'failed'],
+      [refused(501, 'HTTP 501'), 'failed'],
+      [refused(403, 'Invalid origin', 'feature_not_supported'), 'failed'],
+      [refused(400, 'Email address is invalid', 'email_address_invalid'), 'email-invalid'],
+    ];
+
+    for (const [error, problem] of cases) {
+      const b = browser();
+      b.answers.push(error);
+      const page = b.open();
+      await page.submit({ email: EMAIL });
+      assert.equal(page.get().step, 'email', problem);
+      assert.equal(page.get().problem, problem);
+      assert.equal(page.get().email, EMAIL, 'the address typed stays');
+      assert.equal(page.get().busy, false);
+      assert.equal(b.everyTab.kept.size, 0, 'nothing kept: no code was sent');
+    }
+  });
+});
+
+describe('what is kept', () => {
+  test('a reload opens on the code step with the digits typed; a new tab on the code step', async () => {
+    const b = browser();
+    const tab = storage();
+    const page = await onCodeStep(b, tab);
+    page.typeCode('123');
+
+    b.at.now += 2 * MINUTE;
+    const reloaded = b.open(tab).get();
+    assert.equal(reloaded.step, 'code');
+    assert.equal(reloaded.email, EMAIL);
+    assert.equal(reloaded.code, '123');
+
+    const newTab = b.open().get();
+    assert.equal(newTab.step, 'code');
+    assert.equal(newTab.email, EMAIL);
+    assert.equal(newTab.code, '', "another tab's digits are its own");
+  });
+
+  test('a whole code kept is not checked by itself after a reload', async () => {
+    const b = browser();
+    const tab = storage();
+    const page = await onCodeStep(b, tab);
+    b.answers.push(new TypeError('Failed to fetch'));
+    page.typeCode('123456');
+    await settled();
+    assert.equal(page.get().problem, 'offline');
+    const reloaded = b.open(tab);
+    await settled();
+    assert.equal(reloaded.get().code, '123456');
+    assert.equal(b.asked.filter(([name]) => name === 'code').length, 1);
+  });
+
+  test('the wait and the tries used outlast a reload', async () => {
+    const b = browser();
+    const tab = storage();
+    const page = await onCodeStep(b, tab);
+    b.answers.push(WRONG(), WRONG());
+    await page.submit({ code: '111111' });
+    await page.submit({ code: '222222' });
+    const reloaded = b.open(tab);
+    assert.equal(reloaded.get().tries, 2);
+    await reloaded.sendAgain();
+    assert.equal(
+      b.asked.filter(([name]) => name === 'send').length,
+      1,
+      'no second send inside the wait',
+    );
+  });
+
+  test('after ten minutes, or with a clock moved back, the page starts again', async () => {
+    for (const move of [10 * MINUTE, -5 * MINUTE]) {
+      const b = browser();
+      const tab = storage();
+      const page = await onCodeStep(b, tab);
+      page.typeCode('12');
+      b.at.now += move;
+      assert.equal(b.open(tab).get().step, 'email');
+      assert.equal(b.everyTab.kept.size, 0, 'the address is gone from the browser');
+      assert.equal(tab.kept.size, 0);
+    }
+  });
+
+  test('another email, and a sign-in, leave nothing behind', async () => {
+    const b = browser();
+    const tab = storage();
+    const page = await onCodeStep(b, tab);
+    page.typeCode('12');
+    page.go('email');
+    assert.equal(page.get().step, 'email');
+    assert.equal(page.get().email, EMAIL, 'the address is there to correct');
+    assert.equal(page.get().code, '');
+    assert.equal(b.everyTab.kept.size + tab.kept.size, 0);
+
+    await page.submit({ email: EMAIL });
+    await page.submit({ code: '123456' });
+    assert.equal(page.get().step, 'signed-in');
+    assert.equal(b.everyTab.kept.size + tab.kept.size, 0);
+  });
+
+  test('storage that refuses, or holds something else, never stops a sign-in', async () => {
+    const b = browser();
+    const refuses = {
+      getItem() {
+        throw new Error('refused');
+      },
+      setItem() {
+        throw new Error('refused');
+      },
+      removeItem() {
+        throw new Error('refused');
+      },
+    };
+    b.everyTab.getItem = refuses.getItem;
+    b.everyTab.setItem = refuses.setItem;
+    b.everyTab.removeItem = refuses.removeItem;
+    const page = await onCodeStep(b, refuses);
+    await page.submit({ code: '123456' });
+    assert.equal(page.get().step, 'signed-in');
+
+    for (const junk of ['{', '7', 'null', '[]', '{"email":3}', '{"email":"a@b.co"}']) {
+      const other = browser();
+      other.everyTab.setItem('sign-in:pending', junk);
+      assert.equal(other.open().get().step, 'email', junk);
+    }
+  });
+
+  test('a newer code asked for in another tab counts here too', async () => {
+    const b = browser();
+    const first = await onCodeStep(b);
+    b.at.now += MINUTE;
+    const second = b.open();
+    await second.sendAgain();
+    b.at.now += 4.5 * MINUTE;
+    first.adopt();
+    assert.equal(first.dead(), null, 'the newer code still works');
+  });
+});
+
+describe('the code', () => {
+  test('digits are read out of anything typed or pasted', () => {
+    const { digitsIn } = logic;
+    assert.equal(digitsIn('123456'), '123456');
+    assert.equal(digitsIn('123 456'), '123456');
+    assert.equal(digitsIn('123-456'), '123456');
+    assert.equal(digitsIn(' 12a3 '), '123');
+    assert.equal(digitsIn('Your sign-in code is 048213. It works for 5 minutes.'), '048213');
+    assert.equal(digitsIn('Sent at 10:42: 048 213'), '048213');
+    assert.equal(digitsIn('1234567'), '123456');
+    assert.equal(digitsIn(''), '');
+  });
+
+  test('is checked once, as soon as it is whole', async () => {
+    const b = browser();
+    const page = await onCodeStep(b);
+
+    for (const typed of ['1', '12', '123', '1234', '12345']) {
+      page.typeCode(typed);
+    }
+
+    assert.equal(b.asked.length, 1, 'only the send');
+    page.typeCode('123456');
+    void page.submit({ code: '123456' });
+    await settled();
+    assert.deepEqual(b.asked.slice(1), [['code', { email: EMAIL, otp: '123456' }]]);
+    assert.equal(page.get().step, 'signed-in');
+  });
+
+  test('too short a code is refused here and costs no try', async () => {
+    const b = browser();
+    const page = await onCodeStep(b);
+    await page.submit({ code: '123' });
+    assert.equal(page.get().problem, 'code-short');
+    assert.equal(page.get().tries, 0);
+    assert.equal(b.asked.length, 1);
+  });
+
+  test('works for three tries, then no more until a new one is sent', async () => {
+    const b = browser();
+    const page = await onCodeStep(b);
+
+    for (const [i, code] of ['111111', '222222'].entries()) {
+      b.answers.push(WRONG());
+      await page.submit({ code });
+      assert.equal(page.get().problem, 'code-wrong');
+      assert.equal(page.get().tries, i + 1);
+      assert.equal(page.dead(), null);
+    }
+
+    b.answers.push(WRONG());
+    await page.submit({ code: '333333' });
+    assert.equal(page.get().problem, 'code-used-up');
+    assert.equal(page.dead(), 'code-used-up');
+    await page.submit({ code: '444444' });
+    assert.equal(b.asked.filter(([name]) => name === 'code').length, 3, 'a fourth is never sent');
+
+    b.at.now += MINUTE;
+    await page.sendAgain();
+    assert.equal(page.dead(), null);
+    assert.equal(page.get().tries, 0);
+    assert.equal(page.get().problem, null);
+    assert.equal(page.get().sentAgain, true);
+  });
+
+  test('works for five minutes, by the page’s own clock', async () => {
+    const b = browser();
+    const page = await onCodeStep(b);
+    b.at.now += 5 * MINUTE - 1;
+    assert.equal(page.dead(), null);
+    b.at.now += 1;
+    assert.equal(page.dead(), 'code-expired');
+    await page.submit({ code: '123456' });
+    assert.equal(page.get().problem, 'code-expired');
+    assert.equal(b.asked.length, 1, 'an old code is never sent');
+  });
+
+  test('a lost connection, too many requests and a server error cost no try and keep the code', async () => {
+    for (const [error, problem] of [
+      [new TypeError('Load failed'), 'offline'],
+      [LIMITED(), 'too-many'],
+      [refused(500, 'Internal'), 'failed'],
+    ]) {
+      const b = browser();
+      const page = await onCodeStep(b);
+      b.answers.push(error);
+      await page.submit({ code: '123456' });
+      assert.equal(page.get().problem, problem);
+      assert.equal(page.get().tries, 0);
+      assert.equal(page.get().code, '123456');
+      assert.equal(page.get().step, 'code');
+    }
+  });
+
+  test('an account that is blocked is told so, once its own code was right', async () => {
+    const b = browser();
+    const page = await onCodeStep(b);
+    b.answers.push(
+      refused(403, 'You have been banned from this application.', 'feature_not_supported'),
+    );
+    await page.submit({ code: '123456' });
+    assert.equal(page.get().problem, 'blocked');
+  });
+});
+
+describe('sending again', () => {
+  test('waits 30 seconds, then sends once and forgets the old digits', async () => {
+    const b = browser();
+    const page = await onCodeStep(b);
+    page.typeCode('12');
+    b.at.now += 29_999;
+    await page.sendAgain();
+    assert.equal(b.asked.length, 1, 'too soon');
+    b.at.now += 1;
+    const again = page.sendAgain();
+    void page.sendAgain();
+    await again;
+    assert.equal(b.asked.length, 2);
+    assert.equal(page.get().code, '');
+    assert.equal(page.get().sentAgain, true);
+    await page.sendAgain();
+    assert.equal(b.asked.length, 2, 'the wait starts again');
+  });
+
+  test('refused for too many, it waits a minute and keeps the step', async () => {
+    const b = browser();
+    const page = await onCodeStep(b);
+    b.at.now += 30_000;
+    b.answers.push(LIMITED());
+    await page.sendAgain();
+    assert.equal(page.get().step, 'code');
+    assert.equal(page.get().problem, 'too-many');
+    b.at.now += 59_999;
+    await page.sendAgain();
+    assert.equal(b.asked.length, 2);
+    b.at.now += 1;
+    await page.sendAgain();
+    assert.equal(b.asked.length, 3);
+  });
+});
+
+describe('whether an address has an account', () => {
+  /*
+   * With sign-up closed, Neon Auth answers a send the same for every address, but a code checked for an address
+   * with an account is refused as wrong, expired or tried too often, and one for any other address always as
+   * wrong. The page must show the same steps for both.
+   */
+  test('is never told: the page shows the same after every refusal Neon Auth gives', async () => {
+    const seen = async (refusals) => {
+      const b = browser();
+      const page = await onCodeStep(b);
+      const states = [];
+
+      for (const refusal of refusals) {
+        b.answers.push(refusal());
+        await page.submit({ code: '111111' });
+        const { step, problem, tries, sentAgain } = page.get();
+        states.push({ step, problem, tries, sentAgain, dead: page.dead() });
+      }
+
+      return states;
+    };
+    const nobody = await seen([WRONG, WRONG, WRONG]);
+
+    for (const refusals of [
+      [WRONG, WRONG, USED_UP],
+      [USED_UP, WRONG, WRONG],
+      [EXPIRED, EXPIRED, EXPIRED],
+      [WRONG, EXPIRED, USED_UP],
+      [() => refused(404, 'User not found', 'user_not_found'), WRONG, WRONG],
+    ]) {
+      assert.deepEqual(await seen(refusals), nobody);
+    }
+  });
+
+  test('nor by the words for a closed app, which hold for everyone', async () => {
+    const source = fs.readFileSync(path.join(ROOT, LOOK), 'utf8');
+    const closed = source.slice(source.indexOf('  closed: {'), source.indexOf('  unknown: {'));
+    const unknown = source.slice(source.indexOf('  unknown: {'), source.indexOf('const PROBLEMS'));
+
+    for (const words of [closed, unknown]) {
+      assert.ok(words.includes('If you can sign in with ${email}'), 'the code step says "if"');
+      assert.doesNotMatch(
+        words,
+        /We sent|no account|don’t have an account|new here\? (sign|create)/i,
+      );
+    }
+  });
+});
+
+describe('after the code', () => {
+  test('someone new is asked for a name while sign-up is open, and may skip it', async () => {
+    const b = browser({ asksName: true });
+    const page = await onCodeStep(b);
+    b.answers.push({ data: { user: { name: '' } } });
+    await page.submit({ code: '123456' });
+    assert.equal(page.get().step, 'name');
+    await page.submit({ name: '  Sam Rivers ' });
+    assert.deepEqual(b.asked.at(-1), ['name', { name: 'Sam Rivers' }]);
+    assert.equal(page.get().step, 'signed-in');
+
+    for (const leave of [(p) => p.skipName(), (p) => p.submit({ name: ' ' })]) {
+      const other = browser({ asksName: true });
+      const second = await onCodeStep(other);
+      other.answers.push({ data: { user: { name: '' } } });
+      await second.submit({ code: '123456' });
+      await leave(second);
+      assert.equal(second.get().step, 'signed-in');
+      assert.equal(other.asked.filter(([name]) => name === 'name').length, 0);
+    }
+  });
+
+  test('someone with a name, or an app that asks for none, goes straight on', async () => {
+    for (const [asksName, name] of [
+      [true, 'Sam'],
+      [false, ''],
+    ]) {
+      const b = browser({ asksName });
+      const page = await onCodeStep(b);
+      b.answers.push({ data: { user: { name } } });
+      await page.submit({ code: '123456' });
+      assert.equal(page.get().step, 'signed-in');
+    }
+  });
+
+  test('a name that can’t be saved keeps the step, so it can be tried again or skipped', async () => {
+    const b = browser({ asksName: true });
+    const page = await onCodeStep(b);
+    b.answers.push({ data: { user: { name: '' } } }, refused(500, 'Internal'));
+    await page.submit({ code: '123456' });
+    await page.submit({ name: 'Sam' });
+    assert.equal(page.get().step, 'name');
+    assert.equal(page.get().problem, 'failed');
+    page.skipName();
+    assert.equal(page.get().step, 'signed-in');
+  });
+
+  test('a browser that kept no session is told so, on the email step', async () => {
+    const b = browser();
+    const page = await onCodeStep(b);
+    await page.submit({ code: '123456' });
+    page.notKept();
+    assert.equal(page.get().step, 'email');
+    assert.equal(page.get().problem, 'not-kept');
+    assert.equal(page.get().email, EMAIL);
+  });
+
+  test('goes on only to a page of this app', () => {
+    const { pageAfter, signInPath } = logic;
+    const next = (path) => new URLSearchParams(signInPath(path).split('?')[1]).get('next');
+    assert.equal(signInPath(), '/sign-in');
+    assert.equal(pageAfter(next('/bookings?day=2#top'), '/'), '/bookings?day=2#top');
+    assert.equal(pageAfter(null, '/home'), '/home');
+
+    for (const bad of [
+      'https://evil.example/',
+      '//evil.example/',
+      '/\\evil.example/',
+      '/\t/evil.example/',
+      '/./\\evil.example',
+      '/a/..//evil.example',
+      'javascript:alert(1)',
+      'bookings',
+      '',
+      '/sign-in',
+      '/sign-in?next=/sign-in',
+      '/api/auth/sign-out',
+    ]) {
+      assert.equal(pageAfter(bad, '/home'), '/home', JSON.stringify(bad));
+    }
+  });
+});
+
+describe('a password, in an app that has it on', () => {
+  test('signs in, and says the same for a wrong password and an unknown email', async () => {
+    const b = browser();
+    const page = b.open();
+    page.go('password');
+    await page.submit({ email: EMAIL, password: 'correct horse' });
+    assert.deepEqual(b.asked, [['password', { email: EMAIL, password: 'correct horse' }]]);
+    assert.equal(page.get().step, 'signed-in');
+    assert.equal(page.get().password, '', 'the password is not kept');
+
+    for (const error of [
+      refused(400, 'Invalid login credentials', 'invalid_credentials'),
+      refused(401, 'Invalid email or password', 'invalid_credentials'),
+      refused(404, 'User not found', 'user_not_found'),
+    ]) {
+      const other = browser();
+      const second = other.open();
+      second.go('password');
+      other.answers.push(error);
+      await second.submit({ email: EMAIL, password: 'nope' });
+      assert.equal(second.get().problem, 'password-wrong');
+    }
+  });
+
+  test('an email never confirmed is sent to the code, which confirms it', async () => {
+    const b = browser();
+    const page = b.open();
+    page.go('password');
+    b.answers.push(refused(422, 'Email not confirmed', 'email_not_confirmed'));
+    await page.submit({ email: EMAIL, password: 'right' });
+    assert.equal(page.get().problem, 'password-unconfirmed');
+    page.go('email');
+    assert.equal(page.get().email, EMAIL);
+  });
+});
+
+describe('whether sign-up is open, read from Neon Auth', () => {
+  const REQUEST = new Request('https://app.example/sign-in');
+  const realFetch = globalThis.fetch;
+  const realNow = Date.now;
+  let sent;
+  let copies = 0;
+  let ahead;
+
+  /** The file with nothing remembered yet, as a Worker that just started. */
+  const fresh = () =>
+    load('src/server/neon-auth/sign-up.ts', `sign-up-${(copies += 1)}.mjs`, {
+      '../same-origin': './same-origin.mjs',
+    });
+
+  const answers = (status, body) => {
+    globalThis.fetch = async (url, init) => {
+      sent.push({ url: String(url), init });
+
+      return new Response(typeof body === 'string' ? body : JSON.stringify(body), { status });
+    };
+  };
+
+  before(async () => {
+    await load('src/server/same-origin.ts', 'same-origin.mjs');
+  });
+
+  beforeEach(() => {
+    sent = [];
+    ahead = 0;
+    Date.now = () => realNow() + ahead;
+    globalThis.__signInCheckEnv = { VITE_NEON_AUTH_URL: 'https://neon.example/db/auth' };
+  });
+
+  after(() => {
+    globalThis.fetch = realFetch;
+    Date.now = realNow;
+  });
+
+  test('closed and open are Neon’s own answers, asked with a sign-up that can never make an account', async () => {
+    for (const [code, value] of [
+      ['EMAIL_PASSWORD_SIGN_UP_DISABLED', 'closed'],
+      ['EMAIL_AND_PASSWORD_SIGN_UP_IS_NOT_ENABLED', 'closed'],
+      ['PASSWORD_TOO_SHORT', 'open'],
+    ]) {
+      const { readSignUp } = await fresh();
+      answers(400, { code, message: 'x' });
+      assert.equal(await readSignUp(REQUEST), value, code);
+    }
+
+    const [{ url, init }] = sent;
+    assert.equal(url, 'https://neon.example/db/auth/sign-up/email');
+    const body = JSON.parse(init.body);
+    assert.ok(body.password.length < 6, 'a password every Neon Auth refuses');
+    assert.match(body.email, /\.invalid$/, 'an address nobody can own');
+    const headers = new Headers(init.headers);
+    assert.equal(headers.get('origin'), 'https://app.example');
+    assert.equal(headers.has('cookie'), false, 'nobody’s cookies');
+  });
+
+  test('anything else is unknown, never guessed', async () => {
+    for (const [status, body] of [
+      [429, { message: 'Too many requests. Please try again later.' }],
+      [400, { code: 'VALIDATION_ERROR' }],
+      [403, { code: 'INVALID_ORIGIN' }],
+      [200, { user: { id: 'x' } }],
+      [400, { code: 'constructor' }],
+      [500, 'oops'],
+      [200, 'null'],
+    ]) {
+      const { readSignUp } = await fresh();
+      answers(status, body);
+      assert.equal(await readSignUp(REQUEST), 'unknown', JSON.stringify(body));
+    }
+
+    const { readSignUp } = await fresh();
+    globalThis.fetch = async () => {
+      throw new TypeError('fetch failed');
+    };
+    assert.equal(await readSignUp(REQUEST), 'unknown');
+    globalThis.__signInCheckEnv = {};
+    assert.equal(await (await fresh()).readSignUp(REQUEST), 'unknown', 'no database yet');
+  });
+
+  test('an answer is used for 30 seconds, then asked again: a switch shows with no publish', async () => {
+    const { readSignUp } = await fresh();
+    answers(400, { code: 'EMAIL_PASSWORD_SIGN_UP_DISABLED' });
+    assert.equal(await readSignUp(REQUEST), 'closed');
+    answers(400, { code: 'PASSWORD_TOO_SHORT' });
+    ahead = 29_000;
+    assert.equal(await readSignUp(REQUEST), 'closed');
+    assert.equal(sent.length, 1);
+    ahead = 31_000;
+    assert.equal(await readSignUp(REQUEST), 'open');
+  });
+
+  test('when Neon can’t be asked, the last answer stands in for ten minutes', async () => {
+    const { readSignUp } = await fresh();
+    answers(400, { code: 'PASSWORD_TOO_SHORT' });
+    assert.equal(await readSignUp(REQUEST), 'open');
+    answers(429, {});
+    ahead = 9 * MINUTE;
+    assert.equal(await readSignUp(REQUEST), 'open');
+    ahead = 11 * MINUTE;
+    assert.equal(await readSignUp(REQUEST), 'unknown');
+  });
+
+  test('Neon that never answers holds the page for a second and a half at most', async () => {
+    const { readSignUp } = await fresh();
+    globalThis.fetch = (_, init) =>
+      new Promise((_resolve, reject) => {
+        init.signal.addEventListener('abort', () => reject(init.signal.reason));
+      });
+    const started = realNow();
+    assert.equal(await readSignUp(REQUEST), 'unknown');
+    assert.ok(realNow() - started < 2_500);
+  });
+});
+
+describe('where things are', () => {
+  const text = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
+
+  test('the logic holds no look, and the look no calls to Neon Auth', () => {
+    const source = text(LOGIC);
+    assert.doesNotMatch(source, /className|from '@\/components/);
+    const look = text(LOOK);
+    assert.doesNotMatch(look, /getAuthClient|useAuthSession|localStorage|sessionStorage|fetch\(/);
+    assert.doesNotMatch(
+      look,
+      /#[0-9a-f]{3,8}\b|\brgb\(|oklch\(/i,
+      'the look uses the app’s tokens',
+    );
+  });
+
+  test('the page is on the list of pages, and the notes send the reader to it', () => {
+    assert.match(text('src/routes.ts'), /route\('sign-in', 'routes\/sign-in\.tsx'\)/);
+    for (const rel of ['src/lib/neon-auth.ts', 'README.md']) {
+      assert.ok(text(rel).includes('src/features/sign-in/sign-in-look.tsx'), rel);
+    }
+  });
+});

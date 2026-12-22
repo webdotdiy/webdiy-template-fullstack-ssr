@@ -18,25 +18,25 @@ import { useSyncExternalStore } from 'react';
  *     const { data, isPending, error } = useAuthSession();
  *     // isPending: true on the server and until the browser's first answer.
  *     //   When the page comes back into view the session is read again, and
- *     //   a signed-out answer stays meanwhile, so a half-filled sign-in form
- *     //   keeps its step and code.
+ *     //   a signed-out answer stays meanwhile, so a form keeps what was typed.
  *     // data: null when signed out; else { user, session }, with
  *     //   data.user.id (text, the same value as auth.user_id() in SQL),
  *     //   data.user.email, data.user.name.
  *
+ *   Signing people in, and new people up, is done already: src/routes/sign-in.tsx
+ *   is a finished page at /sign-in. Change its look, words and settings in
+ *   src/features/sign-in/sign-in-look.tsx, and never write another sign-in form or
+ *   call the sign-in methods yourself. src/features/sign-in/sign-in-logic.ts's
+ *   notes show how to send people to it, and a page only signed-in people may see.
+ *
  *   In an event handler, an effect or a clientLoader (browser only):
  *     const auth = await getAuthClient();
- *     await auth.emailOtp.sendVerificationOtp({ email, type: 'sign-in' });
- *     await auth.signIn.emailOtp({ email, otp }); // the 6-digit code from the email
+ *     await auth.updateUser({ name });
  *     await auth.signOut();
- *     // A refused request (a wrong or expired code, or /api/auth
- *     // answering 501 before the database is turned on) throws: wrap the
- *     // call in try/catch and show error.message. useAuthSession() follows a
- *     // sign-in or sign-out by itself, a moment after the await: right after
- *     // `await auth.signIn...` its data is still null. So leave the sign-in
- *     // page once useAuthSession().data is set (in an effect), never straight
- *     // after the await, or a page that checks the session sends the person
- *     // back to sign in.
+ *     // A refused request (/api/auth answering 501 before the database is
+ *     // turned on, say) throws: wrap the call in try/catch and show
+ *     // error.message. useAuthSession() follows a sign-in or sign-out by
+ *     // itself, a moment after the await.
  *
  *   For the Data API or this app's own protected /api/* routes:
  *     const token = await getAuthToken(); // null when signed out

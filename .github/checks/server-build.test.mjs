@@ -244,6 +244,7 @@ const ROUTES_TS = `import { type RouteConfig, index, route } from '@react-router
 
 export default [
   index('routes/home.tsx'),
+  route('sign-in', 'routes/sign-in.tsx'),
 ${PAGES.map((p) => `  route('${p.path.slice(1)}', '${p.file}'),`).join('\n')}
 ] satisfies RouteConfig;
 `;
@@ -843,7 +844,10 @@ describe('the built Worker', () => {
 
       for (const [p, headers] of [
         ['/api/auth/get-session', { cookie: '__Secure-neon-auth.session_token=check-token' }],
-        ['/api/auth/get-session', { cookie: 'a=1; __Secure-neon-auth.session_token_multi-x=check-token' }],
+        [
+          '/api/auth/get-session',
+          { cookie: 'a=1; __Secure-neon-auth.session_token_multi-x=check-token' },
+        ],
         ['/api/auth/get-session', { authorization: 'Bearer check-token' }],
         // A social sign-in finishes here: Neon redeems the verifier and the challenge cookie for the session.
         [
@@ -855,7 +859,10 @@ describe('the built Worker', () => {
           { cookie: '__Secure-neon-auth.session_challenge=check-challenge' },
         ],
         ['/api/auth/get-session?neon_auth_session_verifier=check-verifier', {}],
-        ['/api/auth/get-session', { cookie: '__Secure-neon-auth.session_challange=check-challenge' }],
+        [
+          '/api/auth/get-session',
+          { cookie: '__Secure-neon-auth.session_challange=check-challenge' },
+        ],
       ]) {
         const res = await call(p, headers);
         assert.ok(
@@ -865,9 +872,12 @@ describe('the built Worker', () => {
       }
 
       // The verifier reaches Neon with the read.
-      const exchange = await call('/api/auth/get-session?neon_auth_session_verifier=check-verifier', {
-        cookie: '__Secure-neon-auth.session_challange=check-challenge',
-      });
+      const exchange = await call(
+        '/api/auth/get-session?neon_auth_session_verifier=check-verifier',
+        {
+          cookie: '__Secure-neon-auth.session_challange=check-challenge',
+        },
+      );
       assert.deepEqual(exchange.upstream, [
         `${UPSTREAM}get-session?neon_auth_session_verifier=check-verifier`,
       ]);
@@ -882,6 +892,61 @@ describe('the built Worker', () => {
       assert.deepEqual(off.upstream, []);
     } finally {
       globalThis.fetch = realFetch;
+    }
+  });
+
+  test("the sign-in page's HTML: its words follow Neon Auth's own answer, and a signed-in person gets no form", async () => {
+    const { default: worker } = await import(pathToFileURL(serverEntry).href);
+    const original = globalThis.fetch;
+    const realNow = Date.now;
+    let ahead = 0;
+    let answer;
+    const page = async (headers = {}) => {
+      // Past the half minute an answer is used for, and the ten minutes the last one stands in.
+      ahead += 11 * 60_000;
+      const res = await worker.fetch(
+        new Request('https://check.example/sign-in', {
+          headers: { accept: 'text/html', ...headers },
+        }),
+        ASSETS_ENV,
+        CTX,
+      );
+      assert.equal(res.status, 200);
+
+      return res.text();
+    };
+    globalThis.fetch = async (input) => {
+      assert.equal(String(input), 'https://auth.check.invalid/neondb/auth/sign-up/email');
+
+      return Response.json(answer, { status: 400 });
+    };
+    Date.now = () => realNow() + ahead;
+
+    try {
+      answer = { code: 'EMAIL_PASSWORD_SIGN_UP_DISABLED' };
+      const closed = await page();
+      assert.match(closed, /<title>Sign in<\/title>/);
+      assert.match(closed, /<meta name="robots" content="noindex"/);
+      assert.match(closed, /<h1[^>]*>Sign in<\/h1>/);
+      assert.match(closed, /Only people who have been added can sign in/);
+      assert.match(closed, /<label for="sign-in-email"/);
+      assert.match(closed, /<form method="post"/, 'nothing typed can end up in the address');
+
+      answer = { code: 'PASSWORD_TOO_SHORT' };
+      const open = await page();
+      assert.match(open, /<h1[^>]*>Sign in or sign up<\/h1>/);
+      assert.doesNotMatch(open, /have been added/);
+
+      answer = { code: 'SOMETHING_ELSE' };
+      const unknown = await page();
+      assert.match(unknown, /<h1[^>]*>Sign in<\/h1>/);
+      assert.match(unknown, /New here and no code comes\?/);
+
+      const cookie = `${'__Secure-neon-auth.session_token'}=check-token`;
+      assert.doesNotMatch(await page({ cookie }), /sign-in-email/);
+    } finally {
+      globalThis.fetch = original;
+      Date.now = realNow;
     }
   });
 
@@ -1261,11 +1326,18 @@ describe('the server and browser helpers', () => {
 // while each social sign-in came back signed out. This reads the names the installed package itself uses.
 describe('the social sign-in names', () => {
   const source = fs.readFileSync(path.join(ROOT, 'src/server/neon-auth/index.ts'), 'utf8');
-  const vendored = fs.readFileSync(path.join(ROOT, 'src/server/neon-auth/vendor/constants.ts'), 'utf8');
+  const vendored = fs.readFileSync(
+    path.join(ROOT, 'src/server/neon-auth/vendor/constants.ts'),
+    'utf8',
+  );
   const one = (text, pattern, what) => {
     const found = [...text.matchAll(pattern)].map((m) => m[1]);
 
-    assert.equal(new Set(found).size, 1, `${what}: expected one value, found ${JSON.stringify(found)}`);
+    assert.equal(
+      new Set(found).size,
+      1,
+      `${what}: expected one value, found ${JSON.stringify(found)}`,
+    );
 
     return found[0];
   };
@@ -1284,19 +1356,34 @@ describe('the social sign-in names', () => {
 
   test("the verifier parameter and the challenge cookie's prefix are the installed package's own", () => {
     const installed = installedAuthSources();
-    const verifier = one(source, /const OAUTH_VERIFIER_PARAM = '([^']+)';/g, 'the template verifier parameter');
+    const verifier = one(
+      source,
+      /const OAUTH_VERIFIER_PARAM = '([^']+)';/g,
+      'the template verifier parameter',
+    );
     const suffix = one(
       source,
       /const OAUTH_CHALLENGE_COOKIE_PREFIX = `\$\{NEON_AUTH_COOKIE_PREFIX\}(\.[^`]+)`;/g,
       "the template challenge cookie's suffix",
     );
-    const prefix = one(vendored, /export const NEON_AUTH_COOKIE_PREFIX = '([^']+)';/g, 'the vendored cookie prefix');
+    const prefix = one(
+      vendored,
+      /export const NEON_AUTH_COOKIE_PREFIX = '([^']+)';/g,
+      'the vendored cookie prefix',
+    );
 
     assert.equal(
-      one(installed, /const NEON_AUTH_SESSION_VERIFIER_PARAM_NAME = "([^"]+)";/g, 'the installed verifier parameter'),
+      one(
+        installed,
+        /const NEON_AUTH_SESSION_VERIFIER_PARAM_NAME = "([^"]+)";/g,
+        'the installed verifier parameter',
+      ),
       verifier,
     );
-    assert.equal(one(installed, /const NEON_AUTH_COOKIE_PREFIX = "([^"]+)";/g, 'the installed cookie prefix'), prefix);
+    assert.equal(
+      one(installed, /const NEON_AUTH_COOKIE_PREFIX = "([^"]+)";/g, 'the installed cookie prefix'),
+      prefix,
+    );
 
     const challenge = one(
       installed,
@@ -1304,7 +1391,10 @@ describe('the social sign-in names', () => {
       'the installed challenge cookie',
     );
 
-    assert.ok(challenge.startsWith(suffix), `the installed challenge cookie ${challenge} does not start with ${suffix}`);
+    assert.ok(
+      challenge.startsWith(suffix),
+      `the installed challenge cookie ${challenge} does not start with ${suffix}`,
+    );
   });
 });
 
@@ -1673,8 +1763,9 @@ describe('the usage notes', () => {
       'no need to read the SDK in node_modules',
       'useAuthSession()',
       'await getAuthClient()',
-      "auth.emailOtp.sendVerificationOtp({ email, type: 'sign-in' })",
-      'auth.signIn.emailOtp({ email, otp })',
+      'src/routes/sign-in.tsx is a finished page at /sign-in',
+      'src/features/sign-in/sign-in-look.tsx',
+      'never write another sign-in form or call the sign-in methods yourself',
       'auth.signOut()',
       'data.user.id',
       'throws: wrap the call in try/catch',
@@ -1684,6 +1775,12 @@ describe('the usage notes', () => {
       'never read the session cookie yourself',
       'await verifyAuthToken(c.req.raw)',
       'send it with the typed client',
+    ],
+    'src/features/sign-in/sign-in-look.tsx': [
+      'the file to change',
+      'which stays as it is',
+      'one field for the code, never six boxes',
+      "never say that an address has, or doesn't have, an account",
     ],
     'src/lib/neon-data.ts': [
       'no need to read the packages in node_modules',
@@ -1894,13 +1991,25 @@ const NOTE_CODE = [
   {
     note: 'src/lib/neon-auth.ts',
     where: 'browser',
-    params: 'email: string, otp: string',
+    params: 'name: string',
     pieces: [
       'const auth = await getAuthClient();',
-      "await auth.emailOtp.sendVerificationOtp({ email, type: 'sign-in' });",
-      'await auth.signIn.emailOtp({ email, otp });',
+      'await auth.updateUser({ name });',
       'await auth.signOut();',
     ],
+  },
+  {
+    note: 'src/features/sign-in/sign-in-logic.ts',
+    where: 'component',
+    pieces: [
+      'const { data, isPending } = useAuthSession();',
+      'const navigate = useNavigate();',
+      'useEffect(() => {',
+      "if (!isPending && !data) navigate(signInPath('/bookings'), { replace: true });",
+      '}, [data, isPending, navigate]);',
+      'if (!data) return null;',
+    ],
+    tail: 'return <p>{data.user.email}</p>;',
   },
   {
     note: 'src/lib/neon-auth.ts',
@@ -2056,8 +2165,6 @@ const NOT_TYPESCRIPT = {
   '.then(...)': 'a call shape, its arguments left out',
   'json()': "named as Remix 2's helper that doesn't exist here",
   'app.get(...)': 'a call shape, its arguments left out',
-  'auth.signIn.email(...)': 'a call shape, its arguments left out',
-  'auth.signUp.email(...)': 'a call shape, its arguments left out',
   ".route('/api/<name>', module)":
     'a call shape with a placeholder (the whole call is in src/server/index.ts)',
   'import type { AppType }': "src/lib/api.ts's own import, named in a comment",
@@ -2073,6 +2180,9 @@ function placeNoteCode() {
       "import { loggedFetch } from '@/lib/fetch';",
       "import { framedOutsidePreview } from '@/lib/framing';",
       "import { type RouteConfig, route } from '@react-router/dev/routes';",
+      "import { useEffect } from 'react';",
+      "import { useNavigate } from 'react-router';",
+      "import { signInPath } from '@/features/sign-in/sign-in-logic';",
       '',
     ],
     server: [
@@ -2133,7 +2243,7 @@ function placeNoteCode() {
     'src/features/check-notes.tsx': files.browser.join('\n'),
     'src/server/check-notes.ts': files.server.join('\n'),
     'src/routes/check-notes.tsx': `import * as notes from '@/features/check-notes';\n\nexport default function CheckNotes() {\n  return <p>{Object.keys(notes).length} notes</p>;\n}\n`,
-    'src/routes.ts': `import { type RouteConfig, index, route } from '@react-router/dev/routes';\n\nexport default [\n  index('routes/home.tsx'),\n  route('check-notes', 'routes/check-notes.tsx'),\n${routes.join('\n')}\n] satisfies RouteConfig;\n`,
+    'src/routes.ts': `import { type RouteConfig, index, route } from '@react-router/dev/routes';\n\nexport default [\n  index('routes/home.tsx'),\n  route('sign-in', 'routes/sign-in.tsx'),\n  route('check-notes', 'routes/check-notes.tsx'),\n${routes.join('\n')}\n] satisfies RouteConfig;\n`,
   };
 }
 
@@ -2321,6 +2431,20 @@ describe('the code the notes teach, as written', () => {
       });
       assert.deepEqual(res, [], `${p} logged an error`);
     }
+  });
+
+  test('the sign-in page answers 404 until the database is turned on', async () => {
+    stubCloudflareWorkers();
+    const { default: worker } = await import(
+      pathToFileURL(path.join(dir, 'dist', 'server', 'index.js')).href
+    );
+    const res = await worker.fetch(
+      new Request('https://check.example/sign-in', { headers: { accept: 'text/html' } }),
+      ASSETS_ENV,
+      CTX,
+    );
+    assert.equal(res.status, 404);
+    assert.match(await res.text(), /<title>Page not found<\/title>/);
   });
 
   // The route the token example calls is a protected one: without a token it answers 401.
