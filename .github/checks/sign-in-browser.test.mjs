@@ -422,7 +422,9 @@ describe('the sign-in page in a browser', { skip }, () => {
         home = fs.mkdtempSync(path.join(os.tmpdir(), 'sign-in-home-'));
         browser = await playwright[name].launch({
           timeout: 60_000,
-          ...(name === 'firefox' ? { env: { ...process.env, HOME: home } } : {}),
+          ...(name === 'firefox'
+            ? { env: { ...process.env, HOME: home, CFFIXED_USER_HOME: home } }
+            : {}),
         });
       });
 
@@ -851,6 +853,7 @@ describe('the sign-in page in a browser', { skip }, () => {
           assert.ok(facts.wide <= facts.view, JSON.stringify(facts));
           assert.ok(facts.type >= 16, 'an iPhone zooms in on smaller type');
           assert.equal(facts.low, 0, 'every control is easy to tap');
+          await page.getByRole('button', { name: 'Use a different email' }).click();
           await page.goto('/check-password');
           await page.getByRole('button', { name: 'Use a password instead' }).click();
           for (const id of ['sign-in-email', 'sign-in-password']) {
