@@ -430,6 +430,12 @@ describe('the sign-in page in a browser', { skip }, () => {
 
       after(async () => {
         await browser?.close();
+
+        // macOS puts folders in a new home that refuse to be deleted until that rule is taken off them.
+        if (process.platform === 'darwin') {
+          spawnSync('/bin/chmod', ['-RN', home]);
+        }
+
         fs.rmSync(home, { recursive: true, force: true });
       });
 
