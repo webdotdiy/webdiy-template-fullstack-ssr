@@ -54,7 +54,7 @@ before(async () => {
   fs.symlinkSync(path.join(ROOT, 'node_modules'), path.join(dir, 'node_modules'), 'dir');
   fs.writeFileSync(
     path.join(dir, 'neon-auth.mjs'),
-    'export const getAuthClient = async () => null;\nexport const useAuthSession = () => ({ data: null });\n',
+    'export const getAuthClient = async () => null;\nexport const refreshAuthSession = async () => ({ data: null });\nexport const useAuthSession = () => ({ data: null });\n',
   );
   logic = await load(LOGIC, 'sign-in-logic.mjs', { '@/lib/neon-auth': './neon-auth.mjs' });
 });
@@ -81,12 +81,25 @@ function storage() {
   };
 }
 
-/** A browser: one storage for every tab, a clock, and what Neon Auth answers next. */
-function browser({ asksName = false } = {}) {
+/** A session as Neon Auth reads it, of an account made this long before it. */
+const session = (name, accountAge = 30 * 24 * 60 * MINUTE) => {
+  const at = Date.parse('2026-01-01T10:01:00Z');
+
+  return {
+    user: { name, createdAt: new Date(at - accountAge) },
+    session: { createdAt: new Date(at).toISOString() },
+  };
+};
+
+/** A browser: one storage for every tab, a clock, and what Neon Auth and the app's server answer next. */
+function browser({ asksName = false, signUp = 'closed' } = {}) {
   const everyTab = storage();
   const at = { now: Date.parse('2026-01-01T10:00:00Z') };
   const asked = [];
   const answers = [];
+  /** What each read of the session gives, the last one from then on: a session, null, or an error thrown. */
+  const reads = [session('Sam')];
+  const setting = { signUp, asked: 0 };
   const call = (name) => async (body) => {
     asked.push([name, body]);
     const answer = answers.shift();
@@ -95,7 +108,7 @@ function browser({ asksName = false } = {}) {
       throw answer;
     }
 
-    return (await answer) ?? { data: { user: { name: 'Sam' } }, error: null };
+    return (await answer) ?? { data: {}, error: null };
   };
   const calls = {
     emailOtp: { sendVerificationOtp: call('send') },
@@ -108,10 +121,30 @@ function browser({ asksName = false } = {}) {
     at,
     asked,
     answers,
+    reads,
+    setting,
     /** Opens the page in a tab: a tab's own storage outlasts a reload. */
     open(thisTab = storage()) {
       const page = logic.createSignIn({
         calls: async () => calls,
+        async session() {
+          const answer = await (reads.length > 1 ? reads.shift() : reads[0]);
+
+          if (answer instanceof Error) {
+            throw answer;
+          }
+
+          return answer;
+        },
+        async signUp() {
+          setting.asked += 1;
+
+          if (setting.signUp instanceof Error) {
+            throw setting.signUp;
+          }
+
+          return setting.signUp;
+        },
         everyTab,
         thisTab,
         now: () => at.now,
@@ -262,7 +295,7 @@ describe('what is kept', () => {
 
     await page.submit({ email: EMAIL });
     await page.submit({ code: '123456' });
-    assert.equal(page.get().step, 'signed-in');
+    assert.equal(page.get().step, 'finishing');
     assert.equal(b.everyTab.kept.size + tab.kept.size, 0);
   });
 
@@ -284,6 +317,7 @@ describe('what is kept', () => {
     b.everyTab.removeItem = refuses.removeItem;
     const page = await onCodeStep(b, refuses);
     await page.submit({ code: '123456' });
+    await page.finish();
     assert.equal(page.get().step, 'signed-in');
 
     for (const junk of ['{', '7', 'null', '[]', '{"email":3}', '{"email":"a@b.co"}']) {
@@ -331,7 +365,7 @@ describe('the code', () => {
     void page.submit({ code: '123456' });
     await settled();
     assert.deepEqual(b.asked.slice(1), [['code', { email: EMAIL, otp: '123456' }]]);
-    assert.equal(page.get().step, 'signed-in');
+    assert.equal(page.get().step, 'finishing');
   });
 
   test('too short a code is refused here and costs no try', async () => {
@@ -495,61 +529,171 @@ describe('whether an address has an account', () => {
   });
 });
 
-describe('after the code', () => {
-  test('someone new is asked for a name while sign-up is open, and may skip it', async () => {
-    const b = browser({ asksName: true });
+describe('what the page says was sent', () => {
+  test('follows the setting as each code is sent, not as it was when the page loaded', async () => {
+    const b = browser({ signUp: 'open' });
     const page = await onCodeStep(b);
-    b.answers.push({ data: { user: { name: '' } } });
+    assert.equal(page.get().sentWhile, 'open');
+    assert.equal(b.setting.asked, 1);
+
+    b.setting.signUp = 'closed';
+    b.at.now += MINUTE;
+    await page.sendAgain();
+    assert.equal(page.get().sentWhile, 'closed');
+    assert.equal(page.get().signUp, 'closed', 'and the email step says so too');
+  });
+
+  test('is never "we sent" when the server can’t say, or takes too long', async (t) => {
+    const b = browser();
+    b.setting.signUp = new TypeError('Failed to fetch');
+    const page = await onCodeStep(b);
+    assert.equal(page.get().sentWhile, 'unknown');
+    assert.equal(page.get().signUp, null, 'what the page loaded with stands on the email step');
+
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const slow = browser();
+    slow.setting.signUp = new Promise(() => {});
+    const waiting = slow.open();
+    const sending = waiting.submit({ email: EMAIL });
+    await settled();
+    assert.equal(waiting.get().step, 'email');
+    t.mock.timers.tick(3_000);
+    await sending;
+    assert.equal(waiting.get().step, 'code');
+    assert.equal(waiting.get().sentWhile, 'unknown');
+  });
+
+  test('is kept with the code over a reload', async () => {
+    const b = browser({ signUp: 'open' });
+    const tab = storage();
+    await onCodeStep(b, tab);
+    b.setting.signUp = 'closed';
+    assert.equal(b.open(tab).get().sentWhile, 'open', 'that code was sent');
+  });
+});
+
+describe('an answer that never comes', () => {
+  test('ends in the lost connection’s words after 20 seconds, and the page can be used again', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const b = browser();
+    const page = await onCodeStep(b);
+    b.answers.push(new Promise(() => {}));
+    const checking = page.submit({ code: '123456' });
+    await settled();
+    t.mock.timers.tick(19_000);
+    await settled();
+    assert.equal(page.get().busy, true);
+    t.mock.timers.tick(1_000);
+    await checking;
+    assert.equal(page.get().busy, false);
+    assert.equal(page.get().problem, 'offline');
+    assert.equal(page.get().tries, 0);
+    page.go('email');
+    assert.equal(page.get().step, 'email');
+  });
+});
+
+describe('after the code', () => {
+  /** The page once a right code was taken, with what the reads of the session give. */
+  const taken = async (b, ...reads) => {
+    b.reads.splice(0, Infinity, ...reads);
+    const page = await onCodeStep(b);
     await page.submit({ code: '123456' });
+    assert.equal(page.get().step, 'finishing', 'nobody is told "you’re in" yet');
+
+    return page;
+  };
+
+  test('someone new is asked for a name once their session is read, and may skip it', async () => {
+    const b = browser({ asksName: true });
+    const page = await taken(b, session('', 200));
+    assert.equal(await page.finish(), null);
     assert.equal(page.get().step, 'name');
     await page.submit({ name: '  Sam Rivers ' });
     assert.deepEqual(b.asked.at(-1), ['name', { name: 'Sam Rivers' }]);
-    assert.equal(page.get().step, 'signed-in');
+    await page.finish();
+    assert.equal(page.get().step, 'signed-in', 'and not asked again');
 
     for (const leave of [(p) => p.skipName(), (p) => p.submit({ name: ' ' })]) {
       const other = browser({ asksName: true });
-      const second = await onCodeStep(other);
-      other.answers.push({ data: { user: { name: '' } } });
-      await second.submit({ code: '123456' });
+      const second = await taken(other, session('', 200));
+      await second.finish();
       await leave(second);
+      await second.finish();
       assert.equal(second.get().step, 'signed-in');
       assert.equal(other.asked.filter(([name]) => name === 'name').length, 0);
     }
   });
 
-  test('someone with a name, or an app that asks for none, goes straight on', async () => {
-    for (const [asksName, name] of [
-      [true, 'Sam'],
-      [false, ''],
+  test('someone with a name, someone who skipped it before, or an app that asks for none, goes straight on', async () => {
+    for (const [asksName, read] of [
+      [true, session('Sam', 200)],
+      [true, session('')],
+      [true, session('', 2 * MINUTE)],
+      [true, { user: { name: '' }, session: {} }],
+      [false, session('', 200)],
     ]) {
-      const b = browser({ asksName });
-      const page = await onCodeStep(b);
-      b.answers.push({ data: { user: { name } } });
-      await page.submit({ code: '123456' });
+      const page = await taken(browser({ asksName }), read);
+      await page.finish();
       assert.equal(page.get().step, 'signed-in');
     }
   });
 
   test('a name that can’t be saved keeps the step, so it can be tried again or skipped', async () => {
     const b = browser({ asksName: true });
-    const page = await onCodeStep(b);
-    b.answers.push({ data: { user: { name: '' } } }, refused(500, 'Internal'));
-    await page.submit({ code: '123456' });
+    const page = await taken(b, session('', 200));
+    await page.finish();
+    b.answers.push(refused(500, 'Internal'));
     await page.submit({ name: 'Sam' });
     assert.equal(page.get().step, 'name');
     assert.equal(page.get().problem, 'failed');
     page.skipName();
+    await page.finish();
     assert.equal(page.get().step, 'signed-in');
   });
 
-  test('a browser that kept no session is told so, on the email step', async () => {
-    const b = browser();
-    const page = await onCodeStep(b);
-    await page.submit({ code: '123456' });
-    page.notKept();
-    assert.equal(page.get().step, 'email');
-    assert.equal(page.get().problem, 'not-kept');
-    assert.equal(page.get().email, EMAIL);
+  test('a browser that kept no session is told so, on the email step, once a second read says it too', async () => {
+    for (const asksName of [false, true]) {
+      const page = await taken(browser({ asksName }), null);
+      assert.ok((await page.finish()) > 0, 'read again after a wait');
+      assert.equal(page.get().step, 'finishing');
+      assert.equal(page.get().problem, null);
+      assert.equal(await page.finish(), null);
+      assert.equal(page.get().step, 'email');
+      assert.equal(page.get().problem, 'not-kept');
+      assert.equal(page.get().email, EMAIL);
+    }
+  });
+
+  test('a read that fails or takes long never blames the browser: it is read until it answers', async (t) => {
+    const lost = new TypeError('Failed to fetch');
+    const page = await taken(browser(), null, lost, lost, lost, session('Sam'));
+
+    assert.ok((await page.finish()) > 0);
+
+    for (let i = 0; i < 3; i += 1) {
+      assert.ok((await page.finish()) > 0);
+      assert.equal(page.get().step, 'finishing');
+      assert.equal(page.get().problem, 'slow');
+    }
+
+    assert.equal(await page.finish(), null);
+    assert.equal(page.get().step, 'signed-in');
+    assert.equal(page.get().problem, null);
+
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let answer;
+    const late = await taken(browser(), new Promise((resolve) => (answer = resolve)));
+    const reading = late.finish();
+    assert.equal(late.finish(), reading, 'one read at a time');
+    t.mock.timers.tick(19_000);
+    assert.equal(late.get().problem, null);
+    t.mock.timers.tick(41_000);
+    assert.equal(late.get().problem, 'slow');
+    assert.equal(late.get().step, 'finishing');
+    answer(session('Sam'));
+    await reading;
+    assert.equal(late.get().step, 'signed-in');
   });
 
   test('goes on only to a page of this app', () => {
@@ -585,6 +729,7 @@ describe('a password, in an app that has it on', () => {
     page.go('password');
     await page.submit({ email: EMAIL, password: 'correct horse' });
     assert.deepEqual(b.asked, [['password', { email: EMAIL, password: 'correct horse' }]]);
+    await page.finish();
     assert.equal(page.get().step, 'signed-in');
     assert.equal(page.get().password, '', 'the password is not kept');
 
@@ -750,6 +895,21 @@ describe('whether sign-up is open, read from Neon Auth', () => {
     assert.equal(await readSignUp(REQUEST), 'open');
     ahead = 11 * MINUTE;
     assert.equal(await readSignUp(REQUEST), 'unknown');
+  });
+
+  test('asked for now, an older answer never stands in', async () => {
+    const { readSignUp } = await fresh();
+    answers(400, { code: 'PASSWORD_TOO_SHORT' });
+    assert.equal(await readSignUp(REQUEST), 'open');
+    answers(400, { code: 'EMAIL_PASSWORD_SIGN_UP_DISABLED' });
+    ahead = 5_000;
+    assert.equal(await readSignUp(REQUEST), 'open', 'a page load may use it');
+    assert.equal(await readSignUp(REQUEST, 'now'), 'closed');
+    assert.equal(await readSignUp(REQUEST), 'closed', 'and the next page load follows');
+    answers(429, {});
+    ahead = 10_000;
+    assert.equal(await readSignUp(REQUEST, 'now'), 'unknown');
+    assert.equal(await readSignUp(REQUEST), 'closed');
   });
 
   test('Neon that never answers holds the page for a second and a half at most', async () => {

@@ -7,6 +7,7 @@ import {
 } from './vendor/constants';
 import { validateSessionData } from './vendor/session/validator';
 import { isStaleViewAs } from './app-admin';
+import { readSignUp } from './sign-up';
 
 /*
  * First-party Neon Auth proxy mount (`/api/auth/*`).
@@ -53,6 +54,14 @@ export async function handleNeonAuth(request: Request, env: NeonAuthBindings): P
 
   if (!path) {
     return Response.json({ error: 'Missing auth path.' }, { status: 404 });
+  }
+
+  // This app's own, not Neon Auth's: whether sign-up is open now, for the words of the sign-in page.
+  if (path === 'sign-up-setting' && request.method === 'GET') {
+    return Response.json(
+      { signUp: await readSignUp(request, 'now') },
+      { headers: { 'Cache-Control': 'no-store' } },
+    );
   }
 
   // A visitor with no session cookie and no bearer token is signed out, and Neon Auth answers null for

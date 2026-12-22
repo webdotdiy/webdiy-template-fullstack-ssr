@@ -4,6 +4,9 @@ import { ownOrigin } from '../same-origin';
 //   Neon Auth itself answers: 'open' (a new email address's first code makes its
 //   account), 'closed' (only people added to the app can sign in), or 'unknown' when
 //   it can't be read in time. src/routes/sign-in.tsx reads it in its loader.
+// readSignUp(request, 'now'): the same, never from an older answer. The page asks for it
+//   with each code it sends (GET /api/auth/sign-up-setting, in ./index.ts), so it says a
+//   code was sent only while sign-up is open.
 //
 // It is for the page's words only: Neon Auth enforces the setting on every sign-in.
 // The person who runs the app changes it in WebDIY, and the page follows within half a
@@ -26,6 +29,8 @@ const ANSWERS: Record<string, SignUp> = {
 
 /** How long an answer is used again, and how long it stands in when Neon can't be asked. */
 const FRESH_MS = 30_000;
+/** Neon Auth refuses more than a few of these in ten seconds, so 'now' may be this long ago. */
+const JUST_NOW_MS = 3_500;
 const STAND_IN_MS = 10 * 60_000;
 const WAIT_MS = 1_500;
 
@@ -58,14 +63,17 @@ async function ask(baseUrl: string, origin: string, signal: AbortSignal): Promis
   return typeof code === 'string' ? code : null;
 }
 
-export async function readSignUp(request: Request): Promise<SignUp> {
+export async function readSignUp(
+  request: Request,
+  asOf: 'lately' | 'now' = 'lately',
+): Promise<SignUp> {
   const baseUrl = import.meta.env.VITE_NEON_AUTH_URL;
 
   if (!baseUrl) {
     return 'unknown';
   }
 
-  if (last && Date.now() - last.at < FRESH_MS) {
+  if (last && Date.now() - last.at < (asOf === 'now' ? JUST_NOW_MS : FRESH_MS)) {
     return last.value;
   }
 
@@ -87,6 +95,10 @@ export async function readSignUp(request: Request): Promise<SignUp> {
     }
   } catch {
     // Too slow, or not reachable: the last answer stands in, or the page's words hold either way.
+  }
+
+  if (asOf === 'now') {
+    return 'unknown';
   }
 
   return last && Date.now() - last.at < STAND_IN_MS ? last.value : 'unknown';

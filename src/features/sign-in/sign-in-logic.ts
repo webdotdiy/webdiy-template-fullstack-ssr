@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { useNavigate, useRevalidator, useSearchParams } from 'react-router';
-import { getAuthClient, useAuthSession } from '@/lib/neon-auth';
+import { useNavigate, useSearchParams } from 'react-router';
+import { getAuthClient, refreshAuthSession, useAuthSession } from '@/lib/neon-auth';
 import type { SignUp } from '@/server/neon-auth/sign-up';
 
 /*
@@ -11,8 +11,8 @@ import type { SignUp } from '@/server/neon-auth/sign-up';
  * One page signs people in and signs new people up. A person types their email,
  * gets a 6-digit code by email and types it. While sign-up is open a new
  * address's first code makes its account; while it is closed only people added
- * to the app get a code. The page's loader reads which one it is, so nothing in
- * the app's code says it.
+ * to the app get a code. The page's loader reads which one it is, and the page
+ * asks again with each code it sends, so nothing in the app's code says it.
  *
  * To send someone to it, use the path signInPath() gives, which brings them back
  * after. A page only signed-in people may see:
@@ -37,6 +37,8 @@ import type { SignUp } from '@/server/neon-auth/sign-up';
  *   - the page never says whether an address has an account: what it says after a
  *     send or a wrong code depends only on what the person did, never on which
  *     refusal Neon Auth gave;
+ *   - "you're in" is said only once this browser's session has been read, and a
+ *     slow or lost connection is never taken for a browser that keeps no cookie;
  *   - a signed-in person is sent on without seeing the form;
  *   - labels, focus, spoken messages and the phone's keyboards.
  */
@@ -50,8 +52,17 @@ const CODE_MS = CODE_MINUTES * 60_000;
 const KEEP_MS = 10 * 60_000;
 const NEXT_CODE_MS = 30_000;
 const LIMITED_MS = 60_000;
-/** How long a sign-in Neon accepted may take to show in this browser. */
+/** How long someone who may be signed in already waits for the session before the form shows. */
 const SETTLE_MS = 8_000;
+/** How long a request may go unanswered before the page says it couldn't connect. */
+const ANSWER_MS = 20_000;
+/** How long a send waits for whether sign-up is open; after it, the words hold either way. */
+const SIGN_UP_MS = 3_000;
+/** The wait before the session is read again: after "signed out", and after a read that failed. */
+const READ_AGAIN_MS = 1_500;
+const READ_FAILED_MS = 3_000;
+/** An account made this close to its session is a new one. */
+const NEW_ACCOUNT_MS = 60_000;
 
 const PENDING_KEY = 'sign-in:pending';
 const DIGITS_KEY = 'sign-in:digits';
@@ -62,7 +73,7 @@ export interface SignInSettings {
   home: string;
   /** Offers a password as well as a code: only for an app whose people already have passwords. */
   password: boolean;
-  /** Asks someone new for their name, which they may skip, once they are in. */
+  /** Asks someone new for their name, once, when their first code let them in; they may skip it. */
   askName: boolean;
 }
 
@@ -82,9 +93,11 @@ export type SignInProblem =
   | 'blocked'
   | 'offline'
   | 'not-kept'
+  | 'slow'
   | 'failed';
 
-type Step = 'email' | 'code' | 'password' | 'name' | 'signed-in';
+/** `finishing`: Neon Auth took the code, and this browser's session is being read. */
+type Step = 'email' | 'code' | 'password' | 'name' | 'finishing' | 'signed-in';
 
 interface SignInState {
   step: Step;
@@ -101,6 +114,10 @@ interface SignInState {
   tries: number;
   nextCodeAt: number;
   sentAgain: boolean;
+  /** Whether sign-up was open when the last code was sent: what the code step may say was sent. */
+  sentWhile: SignUp;
+  /** Whether sign-up is open, as the page last heard it since it loaded; null before that. */
+  signUp: SignUp | null;
 }
 
 const START: SignInState = {
@@ -116,11 +133,18 @@ const START: SignInState = {
   tries: 0,
   nextCodeAt: 0,
   sentAgain: false,
+  sentWhile: 'unknown',
+  signUp: null,
 };
 
 interface Answer {
-  data?: { user?: { name?: string | null } | null } | null;
   error?: unknown;
+}
+
+/** The signed-in session, as the auth client reads it. */
+export interface SignedInSession {
+  user: { name?: string | null; createdAt?: Date | string };
+  session: { createdAt?: Date | string };
 }
 
 /** The auth client's calls this page makes. */
@@ -137,6 +161,10 @@ export interface SignInCalls {
 
 export interface SignInParts {
   calls(): Promise<SignInCalls>;
+  /** Reads this browser's session now: null when it holds none. Rejects when it can't be read. */
+  session(): Promise<SignedInSession | null>;
+  /** Asks the server whether sign-up is open now. */
+  signUp(): Promise<SignUp>;
   /** Kept for every tab, and for this tab only; null where the browser refuses storage. */
   everyTab: Storage | null;
   thisTab: Storage | null;
@@ -201,6 +229,24 @@ function deadCode(state: SignInState, now: number): 'code-expired' | 'code-used-
   return now - state.sentAt >= CODE_MS ? 'code-expired' : null;
 }
 
+/** The promise's answer, or a lost connection's error when none has come in time. */
+function within<T>(ms: number, promise: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new TypeError('network: no answer in time')), ms);
+  });
+
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
+
+/** Whether this session is the account's first: both times are the server's own. */
+function firstSession({ user, session }: SignedInSession): boolean {
+  const apart =
+    new Date(session.createdAt ?? NaN).getTime() - new Date(user.createdAt ?? NaN).getTime();
+
+  return Math.abs(apart) < NEW_ACCOUNT_MS;
+}
+
 function read(storage: Storage | null, key: string): Record<string, unknown> | null {
   try {
     const value: unknown = JSON.parse(storage?.getItem(key) ?? 'null');
@@ -227,12 +273,14 @@ function write(storage: Storage | null, key: string, value: object | null): void
 export function createSignIn(parts: SignInParts) {
   const listeners = new Set<() => void>();
   let asksName = false;
+  let signedOutReads = 0;
+  let reading: Promise<number | null> | undefined;
   let state = restored();
 
   /** The code step kept by this browser, while its code is recent. */
   function kept(): Partial<SignInState> | null {
     const pending = read(parts.everyTab, PENDING_KEY);
-    const { email, sentAt, tries, nextCodeAt } = pending ?? {};
+    const { email, sentAt, tries, nextCodeAt, sentWhile } = pending ?? {};
 
     if (typeof email !== 'string' || typeof sentAt !== 'number') {
       return null;
@@ -253,6 +301,7 @@ export function createSignIn(parts: SignInParts) {
       sentAt,
       tries: typeof tries === 'number' ? tries : 0,
       nextCodeAt: typeof nextCodeAt === 'number' ? Math.min(nextCodeAt, sentAt + LIMITED_MS) : 0,
+      sentWhile: sentWhile === 'open' || sentWhile === 'closed' ? sentWhile : 'unknown',
     };
   }
 
@@ -284,8 +333,8 @@ export function createSignIn(parts: SignInParts) {
   }
 
   function keepPending(): void {
-    const { email, sentAt, tries, nextCodeAt } = state;
-    write(parts.everyTab, PENDING_KEY, { email, sentAt, tries, nextCodeAt });
+    const { email, sentAt, tries, nextCodeAt, sentWhile } = state;
+    write(parts.everyTab, PENDING_KEY, { email, sentAt, tries, nextCodeAt, sentWhile });
   }
 
   function forgetPending(): void {
@@ -299,6 +348,27 @@ export function createSignIn(parts: SignInParts) {
       DIGITS_KEY,
       state.code ? { sentAt: state.sentAt, code: state.code } : null,
     );
+  }
+
+  /** Asks the auth client, for as long as a person can be expected to wait. */
+  function ask<T extends { error?: unknown }>(call: (auth: SignInCalls) => Promise<T>): Promise<T> {
+    return within(ANSWER_MS, parts.calls().then(call)).then((answer) => {
+      if (answer.error) {
+        throw answer.error;
+      }
+
+      return answer;
+    });
+  }
+
+  async function askSignUp(): Promise<SignUp> {
+    const signUp = await within(SIGN_UP_MS, parts.signUp()).catch(() => 'unknown' as const);
+
+    if (signUp !== 'unknown') {
+      set({ signUp });
+    }
+
+    return signUp;
   }
 
   async function sendCode(email: string, again: boolean): Promise<void> {
@@ -315,13 +385,10 @@ export function createSignIn(parts: SignInParts) {
     set({ email, busy: true, problem: null, sentAgain: false });
 
     try {
-      const auth = await parts.calls();
-      const { error } = await auth.emailOtp.sendVerificationOtp({ email, type: 'sign-in' });
-
-      if (error) {
-        throw error;
-      }
-
+      const [sentWhile] = await Promise.all([
+        askSignUp(),
+        ask((auth) => auth.emailOtp.sendVerificationOtp({ email, type: 'sign-in' })),
+      ]);
       const sentAt = parts.now();
       set({
         step: 'code',
@@ -332,6 +399,7 @@ export function createSignIn(parts: SignInParts) {
         tries: 0,
         nextCodeAt: sentAt + NEXT_CODE_MS,
         sentAgain: again,
+        sentWhile,
       });
       keepPending();
       keepDigits();
@@ -348,16 +416,71 @@ export function createSignIn(parts: SignInParts) {
     }
   }
 
-  function signedIn(answer: Answer): void {
-    const nameless = !answer.data?.user?.name?.trim();
+  /** Neon Auth took the sign-in: what is left is to read this browser's session. */
+  function accepted(): void {
     forgetPending();
-    set({
-      step: nameless && answer.data?.user && asksName ? 'name' : 'signed-in',
-      busy: false,
-      code: '',
-      password: '',
-      problem: null,
-    });
+    signedOutReads = 0;
+    set({ step: 'finishing', busy: false, code: '', password: '', problem: null });
+  }
+
+  /** This browser holds the session: a new account is asked for a name, anyone else goes on. */
+  function arrived(session: SignedInSession): void {
+    if (state.step !== 'finishing') {
+      return;
+    }
+
+    const ask = asksName && !session.user.name?.trim() && firstSession(session);
+    asksName = false;
+    set({ step: ask ? 'name' : 'signed-in', problem: null });
+  }
+
+  /**
+   * Reads the session once. Resolves to how long to wait before reading it again, or null
+   * when there is no more to read. Only a session read as signed out, twice, means that the
+   * browser kept no cookie: a read still under way or one that failed says nothing about it.
+   */
+  async function readOnce(): Promise<number | null> {
+    const slow = setTimeout(() => {
+      if (state.step === 'finishing') {
+        set({ problem: 'slow' });
+      }
+    }, ANSWER_MS);
+
+    try {
+      const session = await parts.session();
+
+      if (state.step !== 'finishing') {
+        return null;
+      }
+
+      if (session) {
+        arrived(session);
+
+        return null;
+      }
+
+      signedOutReads += 1;
+
+      if (signedOutReads < 2) {
+        return READ_AGAIN_MS;
+      }
+
+      set({ ...START, signUp: state.signUp, email: state.email, problem: 'not-kept' });
+
+      return null;
+    } catch {
+      if (state.step !== 'finishing') {
+        return null;
+      }
+
+      if (state.problem !== 'slow') {
+        set({ problem: 'slow' });
+      }
+
+      return READ_FAILED_MS;
+    } finally {
+      clearTimeout(slow);
+    }
   }
 
   async function checkCode(typed: string): Promise<void> {
@@ -377,14 +500,8 @@ export function createSignIn(parts: SignInParts) {
     set({ code, busy: true, problem: null, sentAgain: false });
 
     try {
-      const auth = await parts.calls();
-      const answer = await auth.signIn.emailOtp({ email: state.email, otp: code });
-
-      if (answer.error) {
-        throw answer.error;
-      }
-
-      signedIn(answer);
+      await ask((auth) => auth.signIn.emailOtp({ email: state.email, otp: code }));
+      accepted();
     } catch (error) {
       const why = refusalOf(error);
 
@@ -412,14 +529,8 @@ export function createSignIn(parts: SignInParts) {
     set({ email, password, busy: true, problem: null });
 
     try {
-      const auth = await parts.calls();
-      const answer = await auth.signIn.email({ email, password });
-
-      if (answer.error) {
-        throw answer.error;
-      }
-
-      signedIn(answer);
+      await ask((auth) => auth.signIn.email({ email, password }));
+      accepted();
     } catch (error) {
       const why = refusalOf(error);
       set({
@@ -437,7 +548,7 @@ export function createSignIn(parts: SignInParts) {
     }
 
     if (!name) {
-      set({ step: 'signed-in', problem: null });
+      accepted();
 
       return;
     }
@@ -445,13 +556,8 @@ export function createSignIn(parts: SignInParts) {
     set({ name, busy: true, problem: null });
 
     try {
-      const { error } = await (await parts.calls()).updateUser({ name });
-
-      if (error) {
-        throw error;
-      }
-
-      set({ busy: false, step: 'signed-in' });
+      await ask((auth) => auth.updateUser({ name }));
+      accepted();
     } catch (error) {
       set({ busy: false, problem: problemFor(refusalOf(error)) });
     }
@@ -459,7 +565,7 @@ export function createSignIn(parts: SignInParts) {
 
   return {
     get: () => state,
-    /** Whether someone without a name is asked for one. */
+    /** Whether someone new is asked for a name. */
     askName(yes: boolean) {
       asksName = yes;
     },
@@ -513,13 +619,21 @@ export function createSignIn(parts: SignInParts) {
       forgetPending();
       set({ step, code: '', password: '', problem: null, sentAgain: false });
     },
-    skipName() {
-      set({ step: 'signed-in', problem: null });
+    skipName: accepted,
+    arrived,
+    /** Reads the session after a sign-in; one read at a time, whoever asks. */
+    finish(): Promise<number | null> {
+      if (state.step !== 'finishing') {
+        return Promise.resolve(null);
+      }
+
+      reading ??= readOnce().finally(() => {
+        reading = undefined;
+      });
+
+      return reading;
     },
-    /** Neon accepted the sign-in and this browser shows none: it kept no cookie. */
-    notKept() {
-      set({ ...START, email: state.email, problem: 'not-kept' });
-    },
+    askSignUp,
     /** Another tab of this browser asked for a newer code for the same address. */
     adopt() {
       const pending = state.step === 'code' && !state.busy ? kept() : null;
@@ -590,7 +704,29 @@ const onServer = () => false;
 const HINT_ID = 'sign-in-hint';
 const PROBLEM_ID = 'sign-in-problem';
 
-const FIELD_OF: Record<Exclude<Step, 'signed-in'>, 'email' | 'code' | 'password' | 'name'> = {
+/** Asks this app's server whether sign-up is open now; src/server/neon-auth/index.ts answers. */
+async function askServer(): Promise<SignUp> {
+  const answer = await fetch('/api/auth/sign-up-setting');
+  const { signUp } = (await answer.json()) as { signUp?: unknown };
+
+  return signUp === 'open' || signUp === 'closed' ? signUp : 'unknown';
+}
+
+/** This browser's session, read now. */
+async function readBrowserSession(): Promise<SignedInSession | null> {
+  const { data, error } = await refreshAuthSession();
+
+  if (error) {
+    throw error;
+  }
+
+  return data;
+}
+
+const FIELD_OF: Record<
+  Exclude<Step, 'finishing' | 'signed-in'>,
+  'email' | 'code' | 'password' | 'name'
+> = {
   email: 'email',
   code: 'code',
   password: 'password',
@@ -603,16 +739,17 @@ const FIELD_OF: Record<Exclude<Step, 'signed-in'>, 'email' | 'code' | 'password'
  * values, the labels, the phone's keyboards and what a screen reader says.
  */
 export function useSignIn(
-  { signUp, maybeSignedIn }: { signUp: SignUp; maybeSignedIn: boolean },
+  { signUp: signUpAtLoad, maybeSignedIn }: { signUp: SignUp; maybeSignedIn: boolean },
   settings: SignInSettings,
 ) {
   const navigate = useNavigate();
-  const revalidator = useRevalidator();
   const [search] = useSearchParams();
   const session = useAuthSession();
   const [signIn] = useState(() =>
     createSignIn({
       calls: async () => (await getAuthClient()) as unknown as SignInCalls,
+      session: readBrowserSession,
+      signUp: askServer,
       everyTab: browserStorage('localStorage'),
       thisTab: browserStorage('sessionStorage'),
       now: () => Date.now(),
@@ -620,6 +757,7 @@ export function useSignIn(
   );
   const state = useSyncExternalStore(signIn.subscribe, signIn.get, () => START);
   const { step, problem, problems, busy } = state;
+  const signUp = state.signUp ?? signUpAtLoad;
   const ready = useSyncExternalStore(neverChanges, inBrowser, onServer);
   const [now, setNow] = useState(0);
   const [waited, setWaited] = useState(false);
@@ -629,8 +767,8 @@ export function useSignIn(
   const nameRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    signIn.askName(settings.askName && signUp === 'open');
-  }, [signIn, settings.askName, signUp]);
+    signIn.askName(settings.askName);
+  }, [signIn, settings.askName]);
 
   // An email typed before the page's script ran is kept.
   useLayoutEffect(() => {
@@ -665,25 +803,46 @@ export function useSignIn(
     };
   }, [step, state.sentAt, state.nextCodeAt]);
 
-  // Signed in, here or already: on to the next page.
-  const signedIn = Boolean(session.data);
-  const next = pageAfter(search.get('next'), settings.home);
+  // A code or password was right: the session is read until this browser shows it, or shows it kept none.
+  const account = session.data as SignedInSession | null;
 
   useEffect(() => {
-    if (signedIn && !busy && step !== 'name') {
-      navigate(next, { replace: true });
+    if (step === 'finishing' && account) {
+      signIn.arrived(account);
     }
-  }, [signedIn, busy, step, next, navigate]);
+  }, [step, account, signIn]);
 
   useEffect(() => {
-    if (step !== 'signed-in' || signedIn) {
+    if (step !== 'finishing') {
       return;
     }
 
-    const timer = setTimeout(() => signIn.notKept(), SETTLE_MS);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let left = false;
+    const readUntilKnown = async () => {
+      const wait = await signIn.finish();
 
-    return () => clearTimeout(timer);
-  }, [step, signedIn, signIn]);
+      if (wait !== null && !left) {
+        timer = setTimeout(() => void readUntilKnown(), wait);
+      }
+    };
+    void readUntilKnown();
+
+    return () => {
+      left = true;
+      clearTimeout(timer);
+    };
+  }, [step, signIn]);
+
+  // Signed in, here or already: on to the next page.
+  const signedIn = Boolean(account);
+  const next = pageAfter(search.get('next'), settings.home);
+
+  useEffect(() => {
+    if (signedIn && !busy && step !== 'name' && step !== 'finishing') {
+      navigate(next, { replace: true });
+    }
+  }, [signedIn, busy, step, next, navigate]);
 
   useEffect(() => {
     const timer = setTimeout(() => setWaited(true), SETTLE_MS);
@@ -691,25 +850,17 @@ export function useSignIn(
     return () => clearTimeout(timer);
   }, []);
 
-  // The server couldn't read whether sign-up is open: ask it again, twice at most.
-  const asked = useRef(0);
-  const { revalidate } = revalidator;
-
+  // The server couldn't read whether sign-up is open: ask it again, twice at most. An answer
+  // that doesn't come leaves the page as it is.
   useEffect(() => {
-    if (signUp !== 'unknown' || asked.current >= 2) {
+    if (signUp !== 'unknown') {
       return;
     }
 
-    const timer = setTimeout(
-      () => {
-        asked.current += 1;
-        void revalidate();
-      },
-      asked.current === 0 ? 1000 : 4000,
-    );
+    const timers = [1000, 5000].map((ms) => setTimeout(() => void signIn.askSignUp(), ms));
 
-    return () => clearTimeout(timer);
-  }, [signUp, revalidate, revalidator.state]);
+    return () => timers.forEach(clearTimeout);
+  }, [signUp, signIn]);
 
   // The field to type in next: after a step the person took, and after a problem.
   const shown = useRef<{ step: Step; problems: number; sentAt: number } | null>(null);
@@ -721,6 +872,7 @@ export function useSignIn(
     if (
       !ready ||
       !before ||
+      step === 'finishing' ||
       step === 'signed-in' ||
       (before.step === step && before.problems === problems && before.sentAt === state.sentAt)
     ) {
@@ -737,6 +889,7 @@ export function useSignIn(
   }, [ready, step, problem, problems, state.sentAt]);
 
   const moment =
+    step === 'finishing' ||
     step === 'signed-in' ||
     (signedIn && step !== 'name') ||
     (maybeSignedIn && step === 'email' && session.isPending && !waited);
@@ -755,9 +908,13 @@ export function useSignIn(
     readOnly: busy,
   });
 
+  // The way out of a step waits for the answer under way, and says so.
+  const aside = { type: 'button' as const, 'aria-disabled': busy || undefined };
+
   return {
     step: (moment ? 'moment' : step) as SignInStep,
-    signUp,
+    /** Open, closed or not known; in the code step, as it was when the code was sent. */
+    signUp: step === 'code' ? state.sentWhile : signUp,
     email: state.email,
     /** What to say went wrong, or null; `triesLeft` goes with `code-wrong`. */
     problem: saying,
@@ -859,7 +1016,7 @@ export function useSignIn(
     /** The sentence that says what this step is for, and the one that says what went wrong. */
     hint: { id: HINT_ID },
     problemLine: { id: PROBLEM_ID, role: 'alert' as const },
-    /** Always on the page in the code step, empty until there is something to say. */
+    /** Always on the page in the code step, empty until there is something to say; never display: none. */
     statusLine: { role: 'status' as const },
 
     sendAgain: {
@@ -867,10 +1024,10 @@ export function useSignIn(
       onClick: () => void signIn.sendAgain(),
       'aria-disabled': nextCodeIn > 0 || busy || undefined,
     },
-    changeEmail: { type: 'button' as const, onClick: () => signIn.go('email') },
-    usePassword: { type: 'button' as const, onClick: () => signIn.go('password') },
-    useCode: { type: 'button' as const, onClick: () => signIn.go('email') },
-    skipName: { type: 'button' as const, onClick: () => signIn.skipName() },
+    changeEmail: { ...aside, onClick: () => signIn.go('email') },
+    usePassword: { ...aside, onClick: () => signIn.go('password') },
+    useCode: { ...aside, onClick: () => signIn.go('email') },
+    skipName: { ...aside, onClick: () => signIn.skipName() },
   };
 }
 

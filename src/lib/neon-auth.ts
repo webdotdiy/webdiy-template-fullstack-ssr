@@ -278,6 +278,28 @@ export function useAuthSession(): AuthSession {
 }
 
 /**
+ * Reads the session from the server now and resolves to the answer, which every
+ * useAuthSession() then shows too; `error` is set when it couldn't be read. The
+ * finished sign-in page uses it after a sign-in. Browser only.
+ */
+export async function refreshAuthSession(): Promise<AuthSession> {
+  const store = sessionStore(await getAuthClient());
+  await store.get().refetch();
+
+  // Another read started meanwhile: its answer is the one to give.
+  while (store.get().isPending) {
+    await new Promise<void>((resolve) => {
+      const stop = store.listen(() => {
+        stop();
+        resolve();
+      });
+    });
+  }
+
+  return store.get();
+}
+
+/**
  * A short-lived JWT for the signed-in user: attach as
  * `Authorization: Bearer <token>` on Data API queries and this app's own
  * protected /api/* routes. Null when signed out. Browser only.

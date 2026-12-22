@@ -16,7 +16,8 @@ import { cn } from '@/lib/cn';
  *     on its element, which carry the values, labels and keyboards;
  *   - one field for the code, never six boxes: a phone fills in one field, and
  *     a screen reader reads one;
- *   - the problem line, the status line and "Send a new code";
+ *   - the problem line, the status line (on the page even while it is empty, so
+ *     a screen reader hears it change) and "Send a new code";
  *   - words that hold for everyone while sign-up is closed: never say that an
  *     address has, or doesn't have, an account.
  */
@@ -26,40 +27,42 @@ export const SIGN_IN: SignInSettings & { whoToAsk: string } = {
   home: '/',
   /** true only for an app whose people already have passwords. */
   password: false,
-  /** Ask someone new for their name once they are in; they can skip it. */
+  /** Ask someone new for their name, once, when their first code lets them in; they can skip it. */
   askName: true,
   /** Who adds people while sign-up is closed: the owner's name, or a shop's address if the person gave one. */
   whoToAsk: 'the person who runs this app',
 };
 
+/** "6-digit" that never breaks across two lines at its hyphen. */
+const SIX_DIGIT = '6\u2011digit';
+
 /** The words for each sign-up setting: open to anyone, closed to people added, or not known just now. */
 const BY_SIGN_UP = {
   open: {
     title: 'Sign in or sign up',
-    emailHint:
-      'Enter your email and we’ll send you a 6-digit code. If you’re new, the code makes your account.',
+    emailHint: `Enter your email and we’ll send you a ${SIX_DIGIT} code. If you’re new, the code makes your account.`,
     emailNote: null,
     codeHint: (email: string) =>
-      `We sent a 6-digit code to ${email}. It works for ${CODE_MINUTES} minutes.`,
+      `We sent a ${SIX_DIGIT} code to ${email}. It works for ${CODE_MINUTES} minutes.`,
     codeNote: 'No email? Look in your spam folder.',
     sentAgain: 'We sent a new code. Only the newest one works.',
   },
   closed: {
     title: 'Sign in',
-    emailHint: 'Enter your email and we’ll send you a 6-digit code.',
+    emailHint: `Enter your email and we’ll send you a ${SIX_DIGIT} code.`,
     emailNote: `Only people who have been added can sign in. To be added, ask ${SIGN_IN.whoToAsk}.`,
     codeHint: (email: string) =>
-      `If you can sign in with ${email}, a 6-digit code is on its way. It works for ${CODE_MINUTES} minutes.`,
+      `If you can sign in with ${email}, a ${SIX_DIGIT} code is on its way. It works for ${CODE_MINUTES} minutes.`,
     codeNote: `No email? Look in your spam folder, or ask ${SIGN_IN.whoToAsk} if you’ve been added.`,
     sentAgain:
       'If you can sign in with this email, a new code is on its way. Only the newest one works.',
   },
   unknown: {
     title: 'Sign in',
-    emailHint: 'Enter your email and we’ll send you a 6-digit code.',
+    emailHint: `Enter your email and we’ll send you a ${SIX_DIGIT} code.`,
     emailNote: `New here and no code comes? Ask ${SIGN_IN.whoToAsk} to add you.`,
     codeHint: (email: string) =>
-      `If you can sign in with ${email}, a 6-digit code is on its way. It works for ${CODE_MINUTES} minutes.`,
+      `If you can sign in with ${email}, a ${SIX_DIGIT} code is on its way. It works for ${CODE_MINUTES} minutes.`,
     codeNote: `No email? Look in your spam folder, or ask ${SIGN_IN.whoToAsk} to add you.`,
     sentAgain:
       'If you can sign in with this email, a new code is on its way. Only the newest one works.',
@@ -81,6 +84,7 @@ const PROBLEMS: Record<SignInProblem, string | ((triesLeft: number) => string)> 
   offline: 'We couldn’t connect. Check your internet connection and try again.',
   'not-kept':
     'Your browser didn’t keep you signed in. Allow cookies for this page, or open it in its own tab, then try again.',
+  slow: 'We couldn’t finish signing you in yet. Check your internet connection. This page keeps trying.',
   failed: 'Something went wrong on our side. Try again in a minute.',
 };
 
@@ -95,6 +99,7 @@ export function SignInLook({ flow }: { flow: SignInFlow }) {
         <p role="status" className="py-6 text-center text-muted-foreground">
           One moment…
         </p>
+        <Problem flow={flow} />
       </Frame>
     );
   }
@@ -116,7 +121,7 @@ export function SignInLook({ flow }: { flow: SignInFlow }) {
             />
           </div>
           <Problem flow={flow} />
-          <p {...flow.statusLine} className="text-sm text-muted-foreground empty:hidden">
+          <p {...flow.statusLine} className="text-sm text-muted-foreground empty:sr-only">
             {flow.sentAgain ? words.sentAgain : null}
           </p>
           {flow.needsNewCode ? null : (
@@ -234,5 +239,11 @@ function Problem({ flow }: { flow: SignInFlow }) {
 }
 
 function TextButton({ className, ...props }: React.ButtonHTMLAttributes<HTMLButtonElement>) {
-  return <Button variant="link" className={cn('mt-2 px-0', className)} {...props} />;
+  return (
+    <Button
+      variant="link"
+      className={cn('mt-2 px-0 aria-disabled:cursor-default aria-disabled:opacity-60', className)}
+      {...props}
+    />
+  );
 }

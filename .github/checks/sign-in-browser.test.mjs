@@ -55,6 +55,8 @@ const playwright = await findPlaywright();
 function neonAuth() {
   const auth = {
     signUp: 'closed',
+    /** Every read of the setting is refused, as Neon Auth does when it is asked too often. */
+    signUpUnread: false,
     accounts: new Map(),
     codes: new Map(),
     sessions: new Map(),
@@ -65,18 +67,19 @@ function neonAuth() {
     code: '482913',
     origins: new Set(),
   };
+  const LONG_AGO = '2026-01-01T00:00:00.000Z';
   const user = (account) => ({
     id: account.id,
     email: account.email,
     name: account.name,
     emailVerified: true,
-    createdAt: '2026-01-01T00:00:00.000Z',
-    updatedAt: '2026-01-01T00:00:00.000Z',
+    createdAt: account.createdAt ?? LONG_AGO,
+    updatedAt: account.createdAt ?? LONG_AGO,
   });
   const refuse = (status, code, message) => ({ status, body: { code, message } });
   const start = (account) => {
     const token = `check-token-${auth.sessions.size + 1}`;
-    auth.sessions.set(token, account);
+    auth.sessions.set(token, { account, createdAt: new Date().toISOString() });
 
     return {
       status: 200,
@@ -86,13 +89,15 @@ function neonAuth() {
   };
   const answers = {
     'sign-up/email': () =>
-      auth.signUp === 'closed'
-        ? refuse(
-            400,
-            'EMAIL_PASSWORD_SIGN_UP_DISABLED',
-            'Email and password sign up is not enabled',
-          )
-        : refuse(400, 'PASSWORD_TOO_SHORT', 'Password too short'),
+      auth.signUpUnread
+        ? refuse(429, undefined, 'Too many requests. Please try again later.')
+        : auth.signUp === 'closed'
+          ? refuse(
+              400,
+              'EMAIL_PASSWORD_SIGN_UP_DISABLED',
+              'Email and password sign up is not enabled',
+            )
+          : refuse(400, 'PASSWORD_TOO_SHORT', 'Password too short'),
     'email-otp/send-verification-otp'({ email }) {
       if (auth.signUp === 'open' || auth.accounts.has(email)) {
         auth.codes.set(email, { code: auth.code, tries: 0 });
@@ -122,7 +127,12 @@ function neonAuth() {
       auth.codes.delete(email);
 
       if (!auth.accounts.has(email)) {
-        auth.accounts.set(email, { id: `user-${auth.accounts.size + 1}`, email, name: '' });
+        auth.accounts.set(email, {
+          id: `user-${auth.accounts.size + 1}`,
+          email,
+          name: '',
+          createdAt: new Date().toISOString(),
+        });
       }
 
       return start(auth.accounts.get(email));
@@ -135,7 +145,7 @@ function neonAuth() {
         : refuse(401, 'INVALID_EMAIL_OR_PASSWORD', 'Invalid email or password');
     },
     'get-session'(_, token) {
-      const account = auth.sessions.get(token);
+      const { account, createdAt } = auth.sessions.get(token) ?? {};
 
       return {
         status: 200,
@@ -146,8 +156,8 @@ function neonAuth() {
                 userId: account.id,
                 token,
                 expiresAt: '2099-01-01T00:00:00.000Z',
-                createdAt: '2026-01-01T00:00:00.000Z',
-                updatedAt: '2026-01-01T00:00:00.000Z',
+                createdAt,
+                updatedAt: createdAt,
               },
               user: user(account),
             }
@@ -155,7 +165,7 @@ function neonAuth() {
       };
     },
     'update-user'({ name }, token) {
-      const account = auth.sessions.get(token);
+      const { account } = auth.sessions.get(token) ?? {};
 
       if (!account) {
         return refuse(401, 'UNAUTHORIZED', 'Unauthorized');
@@ -204,7 +214,13 @@ function neonAuth() {
   return Object.assign(auth, {
     server,
     reset() {
-      Object.assign(auth, { signUp: 'closed', asked: [], keepsCookie: true, code: '482913' });
+      Object.assign(auth, {
+        signUp: 'closed',
+        signUpUnread: false,
+        asked: [],
+        keepsCookie: true,
+        code: '482913',
+      });
       auth.accounts.clear();
       auth.codes.clear();
       auth.sessions.clear();
@@ -303,12 +319,16 @@ async function serveApp(neonPort) {
 
   // Each page load asks whether sign-up is open, so a test can switch it (sign-in.test.mjs checks the half minute).
   const reader = fs.readFileSync(path.join(dir, 'src/server/neon-auth/sign-up.ts'), 'utf8');
-  assert.ok(reader.includes('const FRESH_MS = 30_000;') && reader.includes('STAND_IN_MS = 10 *'));
+  for (const line of ['const FRESH_MS = 30_000;', 'STAND_IN_MS = 10 *', 'JUST_NOW_MS = 3_500;']) {
+    assert.ok(reader.includes(line), line);
+  }
+
   put(
     'src/server/neon-auth/sign-up.ts',
     reader
       .replace('const FRESH_MS = 30_000;', 'const FRESH_MS = 0;')
-      .replace('STAND_IN_MS = 10 *', 'STAND_IN_MS = 0 *'),
+      .replace('STAND_IN_MS = 10 *', 'STAND_IN_MS = 0 *')
+      .replace('JUST_NOW_MS = 3_500;', 'JUST_NOW_MS = 0;'),
   );
 
   const env = {
@@ -529,7 +549,7 @@ describe('the sign-in page in a browser', { skip }, () => {
           assert.equal(await page.title(), 'Sign in');
           await email(page).fill(` ${EMAIL}`);
           await send(page).click();
-          await says(page, `If you can sign in with ${EMAIL}, a 6-digit code is on its way.`);
+          await says(page, `If you can sign in with ${EMAIL}, a 6\u2011digit code is on its way.`);
           assert.equal(await focused(page), 'sign-in-code', 'the code field is ready to type in');
           await code(page).pressSequentially(neon.code);
           await says(page, `${EMAIL} (Sam)`);
@@ -587,7 +607,7 @@ describe('the sign-in page in a browser', { skip }, () => {
           assert.equal(await page.getByText('have been added').count(), 0);
           await email(page).fill('new@example.com');
           await email(page).press('Enter');
-          await says(page, 'We sent a 6-digit code to new@example.com.');
+          await says(page, 'We sent a 6\u2011digit code to new@example.com.');
           await code(page).fill(neon.code);
           await page.getByRole('heading', { name: 'What’s your name?' }).waitFor();
           assert.equal(await focused(page), 'sign-in-name');
@@ -603,6 +623,24 @@ describe('the sign-in page in a browser', { skip }, () => {
         await page.getByRole('button', { name: 'Skip' }).click();
         await says(page, 'new@example.com (no name)');
         assert.equal(neon.count('update-user'), 0);
+
+        // Asked once: at the next sign-in, a day later here, they go straight on.
+        await page.getByRole('button', { name: 'Sign out' }).click();
+        await says(page, 'signed out');
+        neon.accounts.get('new@example.com').createdAt = new Date(
+          Date.now() - 86_400_000,
+        ).toISOString();
+        await toCode(page, 'new@example.com');
+        await page.evaluate(() => {
+          new MutationObserver(() => {
+            if (document.getElementById('sign-in-name')) {
+              sessionStorage.setItem('check-asked-again', '1');
+            }
+          }).observe(document, { childList: true, subtree: true });
+        });
+        await code(page).fill(neon.code);
+        await says(page, 'new@example.com (no name)');
+        assert.equal(await page.evaluate(() => sessionStorage.getItem('check-asked-again')), null);
       });
 
       as(
@@ -811,6 +849,97 @@ describe('the sign-in page in a browser', { skip }, () => {
         assert.equal(await email(page).inputValue(), EMAIL);
       });
 
+      as(
+        'a new person whose browser keeps no cookie is never told they are in',
+        (n) => {
+          n.signUp = 'open';
+          n.keepsCookie = false;
+        },
+        async (page) => {
+          await toCode(page, 'new@example.com');
+          await page.evaluate(() => {
+            new MutationObserver(() => {
+              if (/You’re in/.test(document.body.innerText)) {
+                globalThis.checkToldIn = true;
+              }
+            }).observe(document, { childList: true, subtree: true });
+          });
+          await code(page).fill(neon.code);
+          await says(page, 'Your browser didn’t keep you signed in.');
+          assert.equal(await email(page).inputValue(), 'new@example.com');
+          assert.equal(await page.evaluate(() => globalThis.checkToldIn), undefined);
+        },
+      );
+
+      as(
+        'after a right code, a slow or lost connection is never blamed on cookies, and the page goes on by itself',
+        known,
+        async (page) => {
+          const blamed = () => page.getByText('Allow cookies').count();
+          await toCode(page);
+          let release;
+          const held = new Promise((resolve) => (release = resolve));
+          await page.route('**/api/auth/get-session*', async (route) => {
+            await held;
+            await route.continue().catch(() => {});
+          });
+          await code(page).fill(neon.code);
+          await says(page, 'One moment…');
+          await page.waitForTimeout(10_000);
+          assert.equal(await blamed(), 0);
+          assert.equal(await email(page).count(), 0, 'the form is not back');
+          release();
+          await says(page, `${EMAIL} (Sam)`);
+
+          await page.unroute('**/api/auth/get-session*');
+          await page.getByRole('button', { name: 'Sign out' }).click();
+          await says(page, 'signed out');
+          await toCode(page);
+          await page.route('**/api/auth/get-session*', (route) => route.abort());
+          await code(page).fill(neon.code);
+          await says(page, 'We couldn’t finish signing you in yet.');
+          await page.waitForTimeout(9_000);
+          assert.equal(await blamed(), 0);
+          assert.equal(await email(page).count(), 0, 'nobody is told to ask for another code');
+          await page.unroute('**/api/auth/get-session*');
+          await says(page, `${EMAIL} (Sam)`);
+        },
+      );
+
+      as(
+        'sign-up closed after the page was opened: a stranger is not told a code was sent',
+        open,
+        async (page) => {
+          await page.goto('/sign-in');
+          await page.getByRole('heading', { name: 'Sign in or sign up' }).waitFor();
+          neon.signUp = 'closed';
+          await email(page).fill('new@example.com');
+          await send(page).click();
+          await says(page, 'If you can sign in with new@example.com');
+          await says(page, 'ask the person who runs this app if you’ve been added');
+          assert.equal(await page.getByText('We sent').count(), 0);
+          assert.equal(neon.codes.size, 0);
+          await page.getByRole('button', { name: 'Use a different email' }).click();
+          await says(page, 'Only people who have been added can sign in.');
+        },
+      );
+
+      as('a check that is never answered lets the person go on', known, async (page) => {
+        await page.clock.install();
+        await toCode(page);
+        await page.route('**/api/auth/sign-in/email-otp', () => {});
+        await code(page).fill(neon.code);
+        const other = page.getByRole('button', { name: 'Use a different email' });
+        await page.getByRole('button', { name: 'Checking…' }).waitFor();
+        assert.equal(await other.getAttribute('aria-disabled'), 'true', 'it says it can’t be used');
+        await page.clock.runFor(21_000);
+        await says(page, 'We couldn’t connect.');
+        assert.equal(await code(page).inputValue(), neon.code);
+        assert.equal(await other.getAttribute('aria-disabled'), null);
+        await other.click();
+        await email(page).waitFor();
+      });
+
       as('the keyboard alone is enough, in the order of the page', known, async (page) => {
         await page.clock.install();
         await page.goto('/sign-in');
@@ -913,6 +1042,72 @@ describe('the sign-in page in a browser', { skip }, () => {
           await page.goto('/sign-in');
           await says(page, 'New here and no code comes?');
           await page.getByRole('heading', { name: 'Sign in or sign up' }).waitFor();
+        },
+      );
+
+      // On a phone the page is left for the mail app just then, and the request is lost with it.
+      for (const at of ['email', 'code']) {
+        as(
+          `asking the server again and losing the request leaves the ${at} step as it is`,
+          known,
+          async (page) => {
+            // Every read of the setting is refused, and every request the page makes to ask again is lost.
+            neon.signUpUnread = true;
+            const lost = [];
+
+            for (const again of ['**/sign-in.data*', '**/api/auth/sign-up-setting*']) {
+              await page.route(again, (route) => {
+                lost.push(route.request().url());
+
+                return route.abort();
+              });
+            }
+
+            await page.goto('/sign-in');
+            await says(page, 'New here and no code comes?');
+            const id = `sign-in-${at}`;
+
+            if (at === 'code') {
+              await email(page).fill(EMAIL);
+              await send(page).click();
+              await code(page).pressSequentially('482');
+            } else {
+              await email(page).fill('sa');
+            }
+
+            await page.evaluate((field) => {
+              globalThis.checkField = document.getElementById(field);
+            }, id);
+            await page.waitForTimeout(7_000);
+            assert.ok(lost.length > 0, 'the page asked again');
+            assert.equal(await page.evaluate(() => globalThis.checkField.isConnected), true);
+            assert.equal(await page.locator(`#${id}`).inputValue(), at === 'code' ? '482' : 'sa');
+            assert.equal(await page.getByText('Something went wrong').count(), 0);
+          },
+        );
+      }
+
+      as(
+        'the status line is there for a screen reader before it has anything to say',
+        known,
+        async (page) => {
+          await page.clock.install();
+          await toCode(page);
+          const line = page.locator('main form p[role=status]');
+          const facts = () =>
+            line.evaluate((el) => {
+              const same = globalThis.checkLine === undefined || globalThis.checkLine === el;
+              globalThis.checkLine = el;
+
+              return { display: getComputedStyle(el).display, text: el.textContent, same };
+            });
+          assert.deepEqual(await facts(), { display: 'block', text: '', same: true });
+          await page.clock.runFor(31_000);
+          await page.getByRole('button', { name: 'Send a new code', exact: true }).click();
+          await says(page, 'a new code is on its way');
+          const after = await facts();
+          assert.equal(after.same, true, 'the same line, now with words');
+          assert.ok((await line.boundingBox()).height > 10, 'and it shows');
         },
       );
 
