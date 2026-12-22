@@ -28,6 +28,7 @@ const ROOT = path.resolve(import.meta.dirname, '..', '..');
 const REQUIRED = process.env.SIGN_IN_REQUIRE_BROWSERS === '1';
 const BROWSERS = (process.env.SIGN_IN_BROWSERS ?? 'chromium,firefox,webkit').split(',');
 const LEFT_OUT = new Set(['node_modules', 'dist', '.react-router', '.wrangler', '.git', '.github']);
+const LOCAL_ORIGIN = /^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?$/;
 const TOKEN_COOKIE = '__Secure-neon-auth.session_token';
 
 async function findPlaywright() {
@@ -62,7 +63,7 @@ function neonAuth() {
     instead: new Map(),
     keepsCookie: true,
     code: '482913',
-    trusts: '',
+    origins: new Set(),
   };
   const user = (account) => ({
     id: account.id,
@@ -181,8 +182,10 @@ function neonAuth() {
     const token = new RegExp(`${TOKEN_COOKIE}=([^;]+)`).exec(req.headers.cookie ?? '')?.[1];
     const body = text ? JSON.parse(text) : {};
     auth.asked.push({ name, body });
-    // Neon Auth answers only an origin it trusts: the served app's own.
-    const foreign = req.method === 'POST' && req.headers.origin !== auth.trusts;
+    // Neon Auth answers only an origin it trusts: the served app's own (`wrangler dev` may write its address
+    // another way, so its host alone is compared).
+    const foreign = req.method === 'POST' && !LOCAL_ORIGIN.test(req.headers.origin ?? '');
+    auth.origins.add(req.headers.origin ?? 'none');
     const instead = foreign
       ? refuse(403, 'INVALID_ORIGIN', 'Invalid origin')
       : auth.instead.get(name);
@@ -403,7 +406,6 @@ describe('the sign-in page in a browser', { skip }, () => {
     assert.ok(playwright, 'SIGN_IN_REQUIRE_BROWSERS=1 and no Playwright found');
     await new Promise((resolve) => neon.server.listen(0, '127.0.0.1', resolve));
     app = await serveApp(neon.server.address().port);
-    neon.trusts = app.base;
   });
 
   after(async () => {
@@ -478,7 +480,7 @@ describe('the sign-in page in a browser', { skip }, () => {
               .locator('body')
               .innerText()
               .catch(() => '');
-            error.message += `\n--- the page at ${page.url()} ---\n${shown.slice(0, 1500)}\n--- asked of Neon Auth ---\n${neon.asked.map((a) => a.name).join(', ')}`;
+            error.message += `\n--- the page at ${page.url()} ---\n${shown.slice(0, 1500)}\n--- asked of Neon Auth ---\n${neon.asked.map((a) => a.name).join(', ')} (from ${[...neon.origins].join(', ')})`;
             throw error;
           } finally {
             await context.close();
