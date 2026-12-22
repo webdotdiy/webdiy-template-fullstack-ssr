@@ -415,12 +415,21 @@ describe('the sign-in page in a browser', { skip }, () => {
     describe(name, { skip: missing }, () => {
       const EMAIL = 'sam@example.com';
       let browser;
+      let home;
 
       before(async () => {
-        browser = await playwright[name].launch();
+        // Firefox gets a home folder of its own: with the person's, a headless one can hang as it starts on a Mac.
+        home = fs.mkdtempSync(path.join(os.tmpdir(), 'sign-in-home-'));
+        browser = await playwright[name].launch({
+          timeout: 60_000,
+          ...(name === 'firefox' ? { env: { ...process.env, HOME: home } } : {}),
+        });
       });
 
-      after(() => browser?.close());
+      after(async () => {
+        await browser?.close();
+        fs.rmSync(home, { recursive: true, force: true });
+      });
 
       /** One person's browser: Neon Auth as `neonIs` sets it, then what `fn` does. */
       const as = (title, neonIs, fn, options = {}) =>
@@ -435,7 +444,12 @@ describe('the sign-in page in a browser', { skip }, () => {
           context.setDefaultTimeout(15_000);
           const page = await context.newPage();
           const errors = [];
-          page.on('pageerror', (error) => errors.push(error.message));
+          page.on('pageerror', (error) => {
+            // WebKit's words for a request the page left behind when it was left itself.
+            if (!/due to access control checks/.test(error.message)) {
+              errors.push(error.message);
+            }
+          });
           page.on('console', (message) => {
             if (/hydrat|did not match|Warning:/i.test(message.text())) {
               errors.push(message.text());

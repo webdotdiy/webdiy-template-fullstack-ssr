@@ -726,8 +726,16 @@ describe('whether sign-up is open, read from Neon Auth', () => {
       new Promise((_resolve, reject) => {
         init.signal.addEventListener('abort', () => reject(init.signal.reason));
       });
+    // The abort's own timer doesn't keep Node running: this one does.
+    const awake = setInterval(() => {}, 100);
     const started = realNow();
-    assert.equal(await readSignUp(REQUEST), 'unknown');
+
+    try {
+      assert.equal(await readSignUp(REQUEST), 'unknown');
+    } finally {
+      clearInterval(awake);
+    }
+
     assert.ok(realNow() - started < 2_500);
   });
 });

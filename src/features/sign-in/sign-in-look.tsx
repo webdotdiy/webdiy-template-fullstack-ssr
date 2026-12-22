@@ -70,7 +70,7 @@ const PROBLEMS: Record<SignInProblem, string | ((triesLeft: number) => string)> 
   'email-invalid': 'That doesn’t look like an email address. Check it and try again.',
   'code-short': 'Type all 6 digits of the code.',
   'code-wrong': (triesLeft) =>
-    `That code didn’t work. Check the newest email from us. ${triesLeft === 1 ? '1 try' : `${triesLeft} tries`} left.`,
+    `That code didn’t work. Check your newest email and try again. ${triesLeft === 1 ? '1 try' : `${triesLeft} tries`} left.`,
   'code-used-up': 'That code was tried too many times. Send a new one.',
   'code-expired': 'That code has run out. Send a new one.',
   'password-wrong': 'That email and password don’t match. Try again, or use a code instead.',
@@ -102,7 +102,7 @@ export function SignInLook({ flow }: { flow: SignInFlow }) {
   if (flow.step === 'code') {
     return (
       <Frame title="Check your email">
-        <p {...flow.hint} className="mt-2 break-words text-muted-foreground">
+        <p {...flow.hint} className="mt-2 wrap-anywhere text-muted-foreground">
           {words.codeHint(flow.email)}
         </p>
         <form {...flow.form} className="mt-6 grid gap-4">
@@ -210,7 +210,7 @@ export function SignInLook({ flow }: { flow: SignInFlow }) {
 /** Around every step: the place for the app's name or logo, and its layout. */
 function Frame({ title, children }: { title?: string; children: React.ReactNode }) {
   return (
-    <main className="grid min-h-dvh place-items-center bg-background px-4 py-10 text-foreground">
+    <main className="grid min-h-dvh grid-cols-1 place-items-center bg-background px-4 py-10 text-foreground">
       <Card className="w-full max-w-md p-6 sm:p-8">
         {title ? <h1 className="text-2xl font-semibold tracking-tight">{title}</h1> : null}
         {children}

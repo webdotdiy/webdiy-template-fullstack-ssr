@@ -930,7 +930,7 @@ describe('the built Worker', () => {
       assert.match(closed, /<h1[^>]*>Sign in<\/h1>/);
       assert.match(closed, /Only people who have been added can sign in/);
       assert.match(closed, /<label for="sign-in-email"/);
-      assert.match(closed, /<form method="post"/, 'nothing typed can end up in the address');
+      assert.match(closed, /<form[^>]* method="post"/, 'nothing typed can end up in the address');
 
       answer = { code: 'PASSWORD_TOO_SHORT' };
       const open = await page();
