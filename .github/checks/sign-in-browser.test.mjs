@@ -62,6 +62,7 @@ function neonAuth() {
     instead: new Map(),
     keepsCookie: true,
     code: '482913',
+    trusts: '',
   };
   const user = (account) => ({
     id: account.id,
@@ -180,7 +181,11 @@ function neonAuth() {
     const token = new RegExp(`${TOKEN_COOKIE}=([^;]+)`).exec(req.headers.cookie ?? '')?.[1];
     const body = text ? JSON.parse(text) : {};
     auth.asked.push({ name, body });
-    const instead = auth.instead.get(name);
+    // Neon Auth answers only an origin it trusts: the served app's own.
+    const foreign = req.method === 'POST' && req.headers.origin !== auth.trusts;
+    const instead = foreign
+      ? refuse(403, 'INVALID_ORIGIN', 'Invalid origin')
+      : auth.instead.get(name);
     auth.instead.delete(name);
     const answer = instead ?? answers[name]?.(body, token) ?? refuse(404, 'NOT_FOUND', 'Not found');
     const cookies =
@@ -398,6 +403,7 @@ describe('the sign-in page in a browser', { skip }, () => {
     assert.ok(playwright, 'SIGN_IN_REQUIRE_BROWSERS=1 and no Playwright found');
     await new Promise((resolve) => neon.server.listen(0, '127.0.0.1', resolve));
     app = await serveApp(neon.server.address().port);
+    neon.trusts = app.base;
   });
 
   after(async () => {

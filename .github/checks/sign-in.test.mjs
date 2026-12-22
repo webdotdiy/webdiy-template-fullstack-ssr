@@ -697,6 +697,38 @@ describe('whether sign-up is open, read from Neon Auth', () => {
     assert.equal(await (await fresh()).readSignUp(REQUEST), 'unknown', 'no database yet');
   });
 
+  test('a published site asks from its own address; the dev server from localhost first, then its own', async () => {
+    const trusting = (trusted) => {
+      globalThis.fetch = async (_, init) => {
+        const origin = new Headers(init.headers).get('origin');
+        sent.push(origin);
+
+        return Response.json(
+          { code: trusted === origin ? 'EMAIL_PASSWORD_SIGN_UP_DISABLED' : 'INVALID_ORIGIN' },
+          { status: trusted === origin ? 400 : 403 },
+        );
+      };
+    };
+    trusting('https://app.example');
+    assert.equal(await (await fresh()).readSignUp(REQUEST), 'closed');
+    assert.deepEqual(sent, ['https://app.example']);
+
+    globalThis.__signInCheckEnv.DEV = true;
+    const box = new Request('https://5173-box0box0box0.e2b.app/sign-in');
+    sent = [];
+    trusting('http://localhost:5173');
+    assert.equal(await (await fresh()).readSignUp(box), 'closed');
+    assert.deepEqual(sent, ['http://localhost:5173'], "the box's address is never needed");
+
+    // An app that turned localhost off: the preview's own address, when the request carries it.
+    sent = [];
+    trusting('https://app.example');
+    assert.equal(await (await fresh()).readSignUp(REQUEST), 'closed');
+    assert.equal(sent.length, 2);
+    trusting('https://elsewhere.example');
+    assert.equal(await (await fresh()).readSignUp(box), 'unknown');
+  });
+
   test('an answer is used for 30 seconds, then asked again: a switch shows with no publish', async () => {
     const { readSignUp } = await fresh();
     answers(400, { code: 'EMAIL_PASSWORD_SIGN_UP_DISABLED' });

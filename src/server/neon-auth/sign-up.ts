@@ -31,6 +31,33 @@ const WAIT_MS = 1_500;
 
 let last: { value: SignUp; at: number } | undefined;
 
+/**
+ * The origins to ask from, in turn: Neon Auth answers only one it trusts. A published
+ * site's own address is one. In the dev server the request may carry the preview box's
+ * address, which is not, so localhost goes first: Neon trusts it unless that is turned off.
+ */
+function originsToTry(request: Request): string[] {
+  const own = ownOrigin(request);
+
+  return import.meta.env.DEV ? ['http://localhost:5173', own] : [own];
+}
+
+async function ask(baseUrl: string, origin: string, signal: AbortSignal): Promise<string | null> {
+  const answer = await fetch(`${baseUrl}/sign-up/email`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Origin: origin,
+      'x-neon-auth-middleware': 'true',
+    },
+    body: JSON.stringify(NEVER_AN_ACCOUNT),
+    signal,
+  });
+  const { code } = (await answer.json()) as { code?: unknown };
+
+  return typeof code === 'string' ? code : null;
+}
+
 export async function readSignUp(request: Request): Promise<SignUp> {
   const baseUrl = import.meta.env.VITE_NEON_AUTH_URL;
 
@@ -43,23 +70,20 @@ export async function readSignUp(request: Request): Promise<SignUp> {
   }
 
   try {
-    const answer = await fetch(`${baseUrl}/sign-up/email`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Origin: ownOrigin(request),
-        'x-neon-auth-middleware': 'true',
-      },
-      body: JSON.stringify(NEVER_AN_ACCOUNT),
-      signal: AbortSignal.timeout(WAIT_MS),
-    });
-    const { code } = (await answer.json()) as { code?: unknown };
-    const value = typeof code === 'string' && Object.hasOwn(ANSWERS, code) ? ANSWERS[code] : null;
+    const signal = AbortSignal.timeout(WAIT_MS);
 
-    if (value) {
-      last = { value, at: Date.now() };
+    for (const origin of originsToTry(request)) {
+      const code = await ask(baseUrl, origin, signal);
 
-      return value;
+      if (code !== null && Object.hasOwn(ANSWERS, code)) {
+        last = { value: ANSWERS[code], at: Date.now() };
+
+        return last.value;
+      }
+
+      if (code !== 'INVALID_ORIGIN') {
+        break;
+      }
     }
   } catch {
     // Too slow, or not reachable: the last answer stands in, or the page's words hold either way.
