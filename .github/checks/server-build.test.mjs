@@ -233,7 +233,30 @@ export default function CheckThrows() {
 ];
 
 const HEALTH_ROUTE = ".get('/api/health', (c) => c.json({ ok: true }))";
-const THROWING_API_ROUTE = `${HEALTH_ROUTE}\n  .get('/api/check-throws', () => {\n    throw new Error('check api failure');\n  })\n  .get('/api/check-own-referrer', (c) => c.json({ ok: true }, 200, { 'Referrer-Policy': 'same-origin' }))`;
+const THROWING_API_ROUTE = `${HEALTH_ROUTE}\n  .get('/api/check-throws', () => {\n    throw new Error('check api failure');\n  })\n  .get('/api/check-own-referrer', (c) => c.json({ ok: true }, 200, { 'Referrer-Policy': 'same-origin' }))\n  .get('/api/check-stream', checkStream)`;
+
+// A route that streams its answer until nobody reads it, as an AI chat or live updates do. It counts the streams
+// it opened and the ones it was told to close.
+const STREAM_ROUTE = `
+function checkStream() {
+  const streams = ((globalThis as { checkStreams?: { opened: number; closed: number } }).checkStreams ??= {
+    opened: 0,
+    closed: 0,
+  });
+
+  return new Response(
+    new ReadableStream({
+      start(controller) {
+        streams.opened += 1;
+        controller.enqueue(new TextEncoder().encode('one'));
+      },
+      cancel() {
+        streams.closed += 1;
+      },
+    }),
+  );
+}
+`;
 
 // The template's protected route example, mounted in the notes' copy where neon-auth.ts's notes say it is.
 const PROTECTED_ROUTE_FILE = 'src/server/routes/example-server-write.ts';
@@ -569,7 +592,10 @@ describe('the built Worker', () => {
     const serverIndex = path.join(work, 'src', 'server', 'index.ts');
     const server = fs.readFileSync(serverIndex, 'utf8');
     assert.ok(server.includes(HEALTH_ROUTE), 'src/server/index.ts chains the health route');
-    fs.writeFileSync(serverIndex, server.replace(HEALTH_ROUTE, THROWING_API_ROUTE));
+    fs.writeFileSync(
+      serverIndex,
+      `${server.replace(HEALTH_ROUTE, THROWING_API_ROUTE)}${STREAM_ROUTE}`,
+    );
 
     serverEntry = build(work, { VITE_NEON_AUTH_URL: 'https://auth.check.invalid/neondb/auth' });
 
@@ -638,6 +664,25 @@ describe('the built Worker', () => {
         (l) => l.includes('[api] GET /api/check-throws failed:') && l.includes('check api failure'),
       ),
     );
+  });
+
+  // Anyone can send HEAD requests to a page or a route. One that streams its answer has to be told that nobody
+  // reads it, or its timers and connections stay (hono before 4.13.28).
+  test('a HEAD request to a streaming route leaves no handler running', async () => {
+    const { default: worker } = await import(pathToFileURL(serverEntry).href);
+
+    for (let i = 0; i < 5; i += 1) {
+      const res = await worker.fetch(
+        new Request('https://check.example/api/check-stream', { method: 'HEAD' }),
+        ASSETS_ENV,
+        CTX,
+      );
+      assert.equal(res.status, 200);
+      assert.equal(res.body, null);
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.deepEqual(globalThis.checkStreams, { opened: 5, closed: 5 });
   });
 
   // Inside the preview's box the dev server hands the Worker the box's own e2b address as the request URL, and
@@ -2523,6 +2568,25 @@ describe('the code the notes teach, as written', () => {
     );
     assert.equal(res.status, 401);
     assert.deepEqual(await res.json(), { error: 'Sign in first.' });
+  });
+
+  // The validator reads Content-Type before the body and before the route's own check of the caller, so a
+  // stranger's header must cost nothing: hono 4.13.27 spent over 5 seconds on this one, 4.13.28 a millisecond.
+  test('a long Content-Type full of unclosed quotes does not hold a validated route', async () => {
+    stubCloudflareWorkers();
+    const { default: worker } = await import(
+      pathToFileURL(path.join(dir, 'dist', 'server', 'index.js')).href
+    );
+    const request = new Request(`https://check.example${PROTECTED_PATH}`, {
+      method: 'POST',
+      headers: { 'content-type': `application/json; a=${'\\"'.repeat(60_000)}` },
+      body: '{}',
+    });
+    const started = performance.now();
+    const res = await worker.fetch(request, ASSETS_ENV, CTX);
+    const ms = performance.now() - started;
+    assert.equal(res.status, 400);
+    assert.ok(ms < 1_000, `the answer took ${Math.round(ms)} ms`);
   });
 
   test('lints clean', () => {
