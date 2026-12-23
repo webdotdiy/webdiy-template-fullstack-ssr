@@ -1,7 +1,35 @@
+import { readFileSync, rmSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { defineConfig } from '@webdiy/starter-vite-preset';
 import { reactRouter } from '@react-router/dev/vite';
 import tailwindcss from '@tailwindcss/vite';
+
+/*
+ * React Router writes the route types while it holds this lock, for a moment at each start. A process killed in
+ * that moment leaves the lock behind, and React Router does not look whether its owner still runs: every later dev
+ * server then stops after 30 seconds, and `pnpm run build` fails. So a lock whose process is gone, or that is
+ * older than any real one, is removed here, before React Router looks.
+ */
+const typegenLock = path.resolve(import.meta.dirname, '.react-router/.typegen.lock');
+
+function removeLeftLock() {
+  try {
+    const owner = Number(readFileSync(typegenLock, 'utf8'));
+
+    if (owner > 0 && Date.now() - statSync(typegenLock).mtimeMs < 10_000) {
+      process.kill(owner, 0); // signal 0 only asks: it throws when there is no such process
+      return;
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EPERM') {
+      return; // the owner runs, as another user
+    }
+  }
+
+  rmSync(typegenLock, { force: true });
+}
+
+removeLeftLock();
 
 /** What a page's components import, in the browser and in the server's render of the same page. */
 const pageLibraries = [

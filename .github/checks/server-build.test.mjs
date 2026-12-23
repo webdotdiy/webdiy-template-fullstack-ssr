@@ -263,12 +263,60 @@ const PROTECTED_ROUTE_FILE = 'src/server/routes/example-server-write.ts';
 const PROTECTED_PATH = '/api/tasks';
 const PROTECTED_MOUNT = `${HEALTH_ROUTE}\n  .route('${PROTECTED_PATH}', exampleServerWrite)`;
 
+// Two more routes of the build, which no bot reads as a page: a loader that streams its answer until nobody reads it,
+// and a page whose loader sends the visitor where the address says (`how=response` writes the redirect by hand).
+const LOADER_ROUTES = [
+  {
+    file: 'routes/check-stream-loader.ts',
+    path: '/check-stream-loader',
+    source: `export function loader() {
+  const streams = ((
+    globalThis as { checkLoaderStreams?: { opened: number; closed: number } }
+  ).checkLoaderStreams ??= { opened: 0, closed: 0 });
+
+  return new Response(
+    new ReadableStream({
+      start(controller) {
+        streams.opened += 1;
+        controller.enqueue(new TextEncoder().encode('one'));
+      },
+      cancel() {
+        streams.closed += 1;
+      },
+    }),
+  );
+}
+`,
+  },
+  {
+    file: 'routes/check-redirect.tsx',
+    path: '/check-redirect',
+    source: `import { redirect } from 'react-router';
+
+export function loader({ request }: { request: Request }) {
+  const { searchParams } = new URL(request.url);
+  const next = searchParams.get('next') ?? '/';
+
+  if (searchParams.get('how') === 'response') {
+    throw new Response(null, { status: 302, headers: { Location: next } });
+  }
+
+  throw redirect(next);
+}
+
+export default function CheckRedirect() {
+  return <main>never rendered</main>;
+}
+`,
+  },
+];
+
 const ROUTES_TS = `import { type RouteConfig, index, route } from '@react-router/dev/routes';
 
 export default [
   index('routes/home.tsx'),
   route('sign-in', 'routes/sign-in.tsx'),
-${PAGES.map((p) => `  route('${p.path.slice(1)}', '${p.file}'),`).join('\n')}
+${[...PAGES, ...LOADER_ROUTES].map((p) => `  route('${p.path.slice(1)}', '${p.file}'),`).join('\n')}
 ] satisfies RouteConfig;
 `;
 
@@ -583,7 +631,7 @@ describe('the built Worker', () => {
   before(() => {
     work = makeCopy('webdiy-server-build-');
 
-    for (const page of PAGES) {
+    for (const page of [...PAGES, ...LOADER_ROUTES]) {
       fs.writeFileSync(path.join(work, 'src', page.file), page.source);
     }
 
@@ -683,6 +731,99 @@ describe('the built Worker', () => {
 
     await new Promise((resolve) => setTimeout(resolve, 50));
     assert.deepEqual(globalThis.checkStreams, { opened: 5, closed: 5 });
+  });
+
+  // The same for a loader in src/routes/, which React Router answers (react-router before 8.5.2).
+  test('a HEAD request to a loader that streams leaves its stream closed', async () => {
+    const { default: worker } = await import(pathToFileURL(serverEntry).href);
+
+    for (let i = 0; i < 5; i += 1) {
+      const res = await worker.fetch(
+        new Request('https://check.example/check-stream-loader', { method: 'HEAD' }),
+        ASSETS_ENV,
+        CTX,
+      );
+      assert.equal(res.status, 200);
+      assert.equal(res.body, null);
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.deepEqual(globalThis.checkLoaderStreams, { opened: 5, closed: 5 });
+  });
+
+  // A browser reads `/\\host`, `///host` and `/<tab>/host` as another site, though each starts like a path of this one.
+  // An app that sends people back to an address it was given must not send them away with one of those. `//host` and
+  // `https://host` name another site openly: React Router lets a loader redirect there, so an app checks those itself.
+  test('a redirect to an address that only looks like a path of this site is refused', async () => {
+    const { default: worker } = await import(pathToFileURL(serverEntry).href);
+    const ask = async (pathname, next, how) => {
+      const url = `https://check.example${pathname}?${new URLSearchParams({ next, how })}`;
+      const res = await worker.fetch(new Request(url), ASSETS_ENV, CTX);
+      return { status: res.status, location: res.headers.get('location'), body: await res.text() };
+    };
+
+    for (const how of ['redirect', 'response']) {
+      for (const next of [
+        '/\\other.example/a',
+        '\\\\other.example/a',
+        '/\\/other.example/a',
+        '///other.example/a',
+        '/\t/other.example/a',
+        '/\t\\other.example/a',
+      ]) {
+        const what = `${how} to ${JSON.stringify(next)}`;
+        await logged(async () => {
+          const page = await ask('/check-redirect', next, how);
+          assert.equal(page.location, null, `${what} answered ${page.status} to ${page.location}`);
+          assert.equal(page.status, 500, what);
+          // What the browser's router asks when a link inside the app leads here.
+          const data = await ask('/check-redirect.data', next, how);
+          assert.equal(
+            data.status,
+            500,
+            `${what}, asked by the router: ${data.body.slice(0, 200)}`,
+          );
+        });
+      }
+
+      const inside = await ask('/check-redirect', '/check-data?tab=2#rows', how);
+      assert.deepEqual([inside.status, inside.location], [302, '/check-data?tab=2#rows']);
+      const outside = await ask('/check-redirect', 'https://other.example/a', how);
+      assert.deepEqual([outside.status, outside.location], [302, 'https://other.example/a']);
+    }
+  });
+
+  // React Router writes the route types under a lock file, and waits 30 seconds for one already there. A dev server
+  // killed while it held the lock leaves it, so vite.config.ts removes a lock whose process is gone, and only that.
+  test('a type lock left by a killed process does not hold the next start; a live one is kept', () => {
+    const lock = path.join(work, '.react-router', '.typegen.lock');
+    const typegen = (timeout) =>
+      spawnSync(process.execPath, ['node_modules/@react-router/dev/bin.cjs', 'typegen'], {
+        cwd: work,
+        encoding: 'utf8',
+        timeout,
+      });
+    const gone = spawnSync(process.execPath, ['-e', '']).pid;
+    fs.mkdirSync(path.dirname(lock), { recursive: true });
+
+    for (const [what, owner, age] of [
+      ['a process that ended', String(gone), 0],
+      ['no process, cut off before it was named', '', 0],
+      ['a number some later process took', String(process.pid), 60],
+    ]) {
+      fs.writeFileSync(lock, owner);
+      fs.utimesSync(lock, Date.now() / 1000 - age, Date.now() / 1000 - age);
+      const run = typegen(25_000);
+      assert.equal(run.status, 0, `the lock of ${what}: ${run.stdout}${run.stderr}`);
+      assert.ok(!fs.existsSync(lock), `the lock of ${what} is still there`);
+    }
+
+    // Held by a process that runs (this one): typegen waits for it, and the lock stays.
+    fs.writeFileSync(lock, String(process.pid));
+    const waiting = typegen(8_000);
+    assert.equal(waiting.error?.code, 'ETIMEDOUT', `${waiting.stdout}${waiting.stderr}`);
+    assert.equal(fs.readFileSync(lock, 'utf8'), String(process.pid));
+    fs.rmSync(lock);
   });
 
   // Inside the preview's box the dev server hands the Worker the box's own e2b address as the request URL, and
