@@ -61,7 +61,8 @@ export default defineConfig(
      * first page load then finds them ready. A library met only while a page
      * renders makes the dev server bundle again: the browser reloads the page,
      * and that one server render runs with two copies of React and fails. Add
-     * a library many pages use here.
+     * a library many pages use here, and take one out when you remove it from
+     * package.json, or each start logs that it could not be resolved.
      */
     optimizeDeps: {
       include: [

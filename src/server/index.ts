@@ -52,7 +52,11 @@ const frameAncestorsSelf: MiddlewareHandler = async (c, next) => {
  * the route set its own value (the route's wins), and an HTML answer that
  * names no charset gets UTF-8. Permissions-Policy lets this app's own pages
  * ask for the camera, the microphone and the location, and keeps every other
- * site's frame from asking. A WebSocket upgrade passes on untouched.
+ * site's frame from asking. A browser keeps the Permissions-Policy of the page
+ * it loaded first, and a link inside the app loads no new one. So to let an
+ * embedded site ask (a video call, a map), change it here for every page: set
+ * on one route, it holds only when that page is the first one opened. A
+ * WebSocket upgrade passes on untouched.
  */
 const DEFAULT_HEADERS: Record<string, string> = {
   'X-Content-Type-Options': 'nosniff',
@@ -100,7 +104,8 @@ const defaultHeaders: MiddlewareHandler = async (c, next) => {
  * /api/* answers another site's script with no Access-Control-Allow-Origin
  * header, so a browser lets only this app's own pages read it. To open a
  * route to other sites on purpose (a public API), name their origins in this
- * function.
+ * function: it answers a browser's preflight request before a route does, so a
+ * cors() on the route alone still leaves that request refused.
  */
 const ownOriginOnly = cors({
   origin: (origin, c) => (origin === ownOrigin(c.req.raw) ? origin : null),

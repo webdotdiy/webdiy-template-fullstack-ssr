@@ -210,7 +210,8 @@ function subscribeToSession(onChange: () => void): () => void {
  *
  * Remove this (readSession returns the store's value as it is) once the
  * installed better-auth carries better-auth PR #12778, which marks such reads
- * isRefetching instead; .github/checks/session.test.mjs fails when it does.
+ * isRefetching instead. It does when, signed out, isPending stays false after
+ * leaving the tab for more than five seconds and coming back.
  */
 const RETURN_READ_MS = 1000;
 
@@ -246,8 +247,9 @@ function watchReturns(made: AuthClient): void {
 
   // Better Auth starts a read by flipping this signal. Flipped while a return is
   // being handled, the read is the return's; a return Better Auth skips (it
-  // reads at most once in five seconds) flips nothing and marks no read.
-  (made.$store.atoms.$sessionSignal as unknown as SignalStore).listen(() => {
+  // reads at most once in five seconds) flips nothing and marks no read. A
+  // release without this signal only loses the holding of that answer.
+  (made.$store.atoms.$sessionSignal as unknown as SignalStore | undefined)?.listen(() => {
     if (returning) {
       returnReadAt = Date.now();
     }
